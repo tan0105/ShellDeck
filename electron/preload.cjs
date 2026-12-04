@@ -8,6 +8,7 @@ const EVENT_CHANNELS = new Set([
   'transfer:progress',
   'transfer:done',
   'transfer:error',
+  'sftp:closed',
   'updater:state',
   'app:toast',
 ])

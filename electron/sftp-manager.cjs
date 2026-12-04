@@ -189,7 +189,7 @@ async function connect(sender, { sessionId, server, sudo = false, sudoPassword =
   close(sessionId)
   const id = String(sessionId)
   const client = new Client()
-  const session = { id, client, sender, server, sudo: Boolean(sudo), sftp: null, home: '/', closing: false, sudoPassword: String(sudoPassword || server.password || '') }
+  const session = { id, client, sender, server, sudo: Boolean(sudo), sftp: null, home: '/', closing: false, disconnected: false, established: false, sudoPassword: String(sudoPassword || server.password || '') }
   sessions.set(id, session)
 
   const host = String(server.host || '')
@@ -236,9 +236,16 @@ async function connect(sender, { sessionId, server, sudo = false, sudoPassword =
     session.sftp = await new Promise((resolve, reject) => {
       client.sftp((error, sftp) => error ? reject(new Error(humanError(error))) : resolve(sftp))
     })
-    session.sftp.on('close', () => {
-      if (!session.closing) close(id)
-    })
+    session.established = true
+    const notifyDisconnected = () => {
+      if (session.closing || session.disconnected) return
+      session.disconnected = true
+      send(session, 'sftp:closed', { sessionId: id })
+      close(id)
+    }
+    session.sftp.on('close', notifyDisconnected)
+    client.on('close', notifyDisconnected)
+    client.on('error', notifyDisconnected)
     if (session.sudo) {
       const needsPassword = await sudoNeedsPassword(session)
       if (needsPassword && !session.sudoPassword) {

@@ -27,6 +27,8 @@ const files = {
   'large.conf': Array.from({ length: 3000 }, (_, index) => `large_line_${String(index + 1).padStart(4, '0')} = ${'abcdefghij'.repeat(12)};`).join('\n') + '\n',
 }
 for (const [name, content] of Object.entries(files)) fs.writeFileSync(path.join(remoteRoot, name), content, 'utf8')
+fs.mkdirSync(path.join(remoteRoot, 'nested'), { recursive: true })
+fs.writeFileSync(path.join(remoteRoot, 'nested', 'inner.conf'), 'nested reconnect fixture\nsecond line\n', 'utf8')
 
 function log(step, value = '') {
   console.log(`[editor] ${step}${value ? ': ' + value : ''}`)
@@ -144,12 +146,16 @@ function attachSftp(sftp) {
 async function startSftpServer() {
   const hostKey = utils.generateKeyPairSync('rsa', { bits: 2048 })
   const clients = new Set()
+  let connectionCount = 0
+  let expectedPassword = 'testpw'
+  let closed = false
   const server = new Server({ hostKeys: [hostKey.private] }, connection => {
+    connectionCount += 1
     clients.add(connection)
     connection.on('close', () => clients.delete(connection))
     connection.on('error', () => {})
     connection.on('authentication', context => {
-      if (context.method === 'password' && context.username === 'tester' && context.password === 'testpw') context.accept()
+      if (context.method === 'password' && context.username === 'tester' && context.password === expectedPassword) context.accept()
       else context.reject(['password'])
     })
     connection.on('ready', () => {
@@ -165,8 +171,19 @@ async function startSftpServer() {
   })
   return {
     port: server.address().port,
+    connectionCount: () => connectionCount,
+    setPassword: password => { expectedPassword = password },
+    disconnectAll: () => {
+      for (const connection of clients) {
+        try { connection._sock.destroy() } catch { connection.end() }
+      }
+      return clients.size
+    },
     close: async () => {
+      if (closed) return
+      closed = true
       for (const connection of clients) connection.end()
+      if (!server.listening) return
       await new Promise(resolve => server.close(resolve))
     },
   }
@@ -202,6 +219,10 @@ async function openEditor(page, name, expected) {
 async function closeEditor(page) {
   await page.locator('.ssh-editor-dialog .um-dialog-actions button', { hasText: '取消' }).click()
   await page.waitForSelector('.ssh-editor-dialog', { state: 'detached' })
+}
+
+async function waitDisconnected(page) {
+  await page.locator('.filetile .ssh-error').filter({ hasText: '操作时会自动重连' }).waitFor({ state: 'visible', timeout: 15000 })
 }
 
 async function editorMetrics(page) {
@@ -385,6 +406,65 @@ async function main() {
     assertEditorLayout(savedMetrics, 'save-and-reopen', savedContent.split('\n').length)
     assert(savedMetrics.firstLine.startsWith('// editor regression save check'), 'saved first line was not shown')
     await closeEditor(page)
+
+    await page.locator('.filetile .ssh-filebtn', { hasText: 'nested' }).click()
+    await page.waitForFunction(() => document.querySelector('.filetile .ssh-filetable')?.textContent.includes('inner.conf'))
+    const lastCrumb = (await page.locator('.filetile .ssh-crumb').last().textContent()).trim()
+    assert.equal(lastCrumb, 'nested', 'nested directory was not opened')
+
+    const connectionBeforeDrop = sftpServer.connectionCount()
+    await page.evaluate(() => {
+      window.__sftpClosedEvents = []
+      window.shellDeck.on('sftp:closed', payload => window.__sftpClosedEvents.push(payload))
+    })
+    assert(sftpServer.disconnectAll() > 0, 'no active SFTP connection to drop')
+    await waitDisconnected(page)
+    await page.screenshot({ path: path.join(screenshotDir, 'reconnect-disconnected.png') })
+    const closedEvents = await page.evaluate(() => window.__sftpClosedEvents)
+    assert(closedEvents.some(payload => payload.sessionId), 'sftp:closed event was not delivered')
+    await page.locator('.ssh-filebar button', { hasText: '刷新' }).click()
+    await page.waitForFunction(() => {
+      const error = document.querySelector('.filetile .ssh-error')
+      return !error && document.querySelector('.filetile .ssh-filetable')?.textContent.includes('inner.conf')
+    }, null, { timeout: 20000 })
+    assert(sftpServer.connectionCount() > connectionBeforeDrop, 'refresh did not reconnect')
+    assert.equal((await page.locator('.filetile .ssh-crumb').last().textContent()).trim(), 'nested', 'refresh lost the current directory')
+    log('disconnect -> refresh auto reconnect ok')
+
+    sftpServer.disconnectAll()
+    await waitDisconnected(page)
+    await openEditor(page, 'inner.conf', 'nested reconnect fixture\nsecond line\n')
+    const editedInner = 'nested reconnect fixture\nsecond line\nsaved after disconnect\n'
+    await page.locator('.ssh-editor').fill(editedInner)
+    sftpServer.disconnectAll()
+    await waitDisconnected(page)
+    await page.locator('.ssh-editor-dialog .um-dialog-actions .um-primary').click()
+    await page.waitForSelector('.ssh-editor-dialog', { state: 'detached', timeout: 20000 })
+    assert.equal(fs.readFileSync(path.join(remoteRoot, 'nested', 'inner.conf'), 'utf8'), editedInner, 'save after disconnect did not reconnect and write')
+    log('disconnect -> edit and save auto reconnect ok')
+
+    sftpServer.disconnectAll()
+    await waitDisconnected(page)
+    await page.locator('.ssh-filebar button').filter({ hasText: /^新建文件$/ }).click()
+    await page.waitForSelector('.ssh-name-dialog')
+    await page.locator('.ssh-name-dialog input').fill('reconnected.txt')
+    await page.locator('.ssh-name-dialog .um-primary').click()
+    await page.waitForSelector('.ssh-editor-dialog')
+    assert(fs.existsSync(path.join(remoteRoot, 'nested', 'reconnected.txt')), 'create file did not reconnect and write')
+    await closeEditor(page)
+    await page.waitForFunction(() => document.querySelector('.filetile .ssh-filetable')?.textContent.includes('reconnected.txt'))
+    assert.equal((await page.locator('.filetile .ssh-crumb').last().textContent()).trim(), 'nested', 'create lost the current directory')
+    log('disconnect -> create file auto reconnect ok')
+
+    sftpServer.disconnectAll()
+    await waitDisconnected(page)
+    const connectionBeforeFailure = sftpServer.connectionCount()
+    sftpServer.setPassword('wrong-password')
+    await page.locator('.ssh-filebar button').filter({ hasText: /^刷新$/ }).click()
+    await page.waitForFunction(() => document.querySelector('.filetile .ssh-error')?.textContent.includes('认证失败'), null, { timeout: 20000 })
+    assert.equal(sftpServer.connectionCount(), connectionBeforeFailure + 1, 'failed reconnect should be attempted exactly once')
+    assert(await page.locator('.ssh-filebar button').filter({ hasText: /^刷新$/ }).isDisabled(), 'session controls should stop after failed reconnect')
+    log('failed reconnect stops without retry loop')
 
     if (rendererErrors.length) throw new Error('renderer errors: ' + rendererErrors.join(' | '))
     log('matrix ok')

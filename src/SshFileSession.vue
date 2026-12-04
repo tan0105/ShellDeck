@@ -44,6 +44,9 @@ const sudoPrompt = ref({ open: false, password: '', error: '' })
 let unsubscribers = []
 let transferTimers = new Map()
 let pasteTimer = 0
+let reconnectPromise = null
+let disposed = false
+const SESSION_LOST = '文件会话已断开，请重新打开'
 
 const fileParent = computed(() => {
   if (!filePath.value || filePath.value === '/') return ''
@@ -63,6 +66,7 @@ const sortedEntries = computed(() => fileEntries.value
   }))
 const selectedEntries = computed(() => sortedEntries.value.filter(entry => selectedNames.value.includes(entry.name)))
 const activeTransfers = computed(() => transfers.value.filter(item => !item.done))
+const sessionUnavailable = computed(() => connectState.value === 'connecting' || connectState.value === 'error')
 
 function notify(message) { emit('notice', message) }
 function newId() { return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}` }
@@ -96,7 +100,7 @@ watch(fileMenu, menu => {
   window.addEventListener('wheel', closeFileMenu, true)
 })
 function openFileMenu(event, entry) {
-  if (connectState.value !== 'ready') return
+  if (connectState.value === 'connecting' || connectState.value === 'error') return
   if (entry && !selectedNames.value.includes(entry.name)) {
     selectedNames.value = [entry.name]
     selectedEntry.value = entry
@@ -279,8 +283,8 @@ async function executePaste(ops, overwrite) {
   fileBusy.value = true
   try {
     for (const op of ops) {
-      if (clip.mode === 'cut') await api.move(props.sessionId, op.path, op.target, overwrite)
-      else await api.copy(props.sessionId, op.path, op.target, overwrite)
+      if (clip.mode === 'cut') await withSession(() => api.move(props.sessionId, op.path, op.target, overwrite))
+      else await withSession(() => api.copy(props.sessionId, op.path, op.target, overwrite))
     }
     if (clip.mode === 'cut') clipboard.value = null
     selectedNames.value = []
@@ -313,7 +317,7 @@ async function pasteClipboard() {
     return
   }
   try {
-    const existing = await api.statMany(props.sessionId, filePath.value, ops.map(op => op.name))
+    const existing = await withSession(() => api.statMany(props.sessionId, filePath.value, ops.map(op => op.name)))
     if (existing.length) {
       overwriteDialog.value = {
         label: '粘贴',
@@ -331,7 +335,7 @@ function moveEntry(entry) {
   askName('移动到（完整路径）', joinPath(entry.name), async target => {
     const value = String(target || '').trim()
     if (!value) return
-    await runWithOverwrite('移动', overwrite => api.move(props.sessionId, joinPath(entry.name), value, overwrite), async () => {
+    await runWithOverwrite('移动', overwrite => withSession(() => api.move(props.sessionId, joinPath(entry.name), value, overwrite)), async () => {
       await loadFiles(filePath.value)
       notify('已移动')
     })
@@ -348,6 +352,65 @@ function joinPath(name) {
   return base.endsWith('/') ? base + name : base + '/' + name
 }
 function localSudoKey() { return 'shelldeck-sudo-' + props.server.id }
+function connectPayload() {
+  return {
+    sessionId: props.sessionId,
+    server: JSON.parse(JSON.stringify(props.server)),
+    sudo: fileSudo.value,
+    sudoPassword: fileSudo.value ? (sudoPasswordOverride.value || props.server.password || '') : '',
+  }
+}
+function isSessionLost(error) {
+  return String(error && error.message ? error.message : error) === SESSION_LOST
+}
+async function reconnectSession() {
+  if (disposed) throw new Error('文件会话已关闭')
+  if (connectState.value === 'ready') return null
+  if (reconnectPromise) return reconnectPromise
+  connectState.value = 'connecting'
+  fileError.value = ''
+  reconnectPromise = (async () => {
+    const info = await api.connect(connectPayload())
+    if (disposed) {
+      api.close(props.sessionId).catch(() => {})
+      throw new Error('文件会话已关闭')
+    }
+    connectState.value = 'ready'
+    fileError.value = ''
+    notify('连接已恢复')
+    return info
+  })().catch(error => {
+    if (!disposed) {
+      const message = error.message || '连接失败'
+      fileError.value = message
+      connectState.value = 'error'
+      if (fileSudo.value && /sudo|root 模式需要登录密码/i.test(message) && /密码|password|sorry|incorrect/i.test(message)) {
+        sudoPrompt.value = { open: true, password: '', error: '' }
+      }
+    }
+    throw error
+  }).finally(() => {
+    reconnectPromise = null
+  })
+  return reconnectPromise
+}
+async function withSession(action) {
+  if (connectState.value === 'disconnected') await reconnectSession()
+  try {
+    return await action()
+  } catch (error) {
+    if (!isSessionLost(error)) throw error
+    connectState.value = 'disconnected'
+    await reconnectSession()
+    return action()
+  }
+}
+async function recoverSession() {
+  try {
+    await reconnectSession()
+    await loadFiles(filePath.value)
+  } catch { /* The inline error already explains the reconnect failure. */ }
+}
 
 async function connectFiles(targetOverride = undefined) {
   const target = targetOverride !== undefined ? targetOverride : (filePath.value || '')
@@ -363,12 +426,7 @@ async function connectFiles(targetOverride = undefined) {
     filePathInput.value = ''
   }
   try {
-    const info = await api.connect({
-      sessionId: props.sessionId,
-      server: JSON.parse(JSON.stringify(props.server)),
-      sudo: fileSudo.value,
-      sudoPassword: fileSudo.value ? (sudoPasswordOverride.value || props.server.password || '') : '',
-    })
+    const info = await api.connect(connectPayload())
     connectState.value = 'ready'
     const start = target || info.home
     await loadFiles(start)
@@ -412,12 +470,11 @@ async function loadFiles(target) {
   pathEditing.value = false
   selectedEntry.value = null
   selectedNames.value = []
-  if (connectState.value !== 'ready') return
+  if (connectState.value === 'connecting' || connectState.value === 'error') return
   fileBusy.value = true
   fileError.value = ''
-  fileEntries.value = []
   try {
-    const data = await api.list(props.sessionId, target || filePath.value || '/')
+    const data = await withSession(() => api.list(props.sessionId, target || filePath.value || '/'))
     filePath.value = data.path || target || '/'
     filePathInput.value = filePath.value
     filePerm.value = data.perm === undefined || data.perm === null ? null : Number(data.perm)
@@ -456,7 +513,7 @@ async function enterEntry(entry) {
   if (entry.type === 'dir') { loadFiles(joinPath(entry.name)); return }
   if (entry.type !== 'link') return
   try {
-    const target = await api.resolveLink(props.sessionId, joinPath(entry.name))
+    const target = await withSession(() => api.resolveLink(props.sessionId, joinPath(entry.name)))
     if (target.type === 'dir') loadFiles(joinPath(entry.name))
     else editFile(entry)
   } catch (error) {
@@ -487,12 +544,12 @@ async function downloadFile(entry) {
   const transferId = newId()
   try {
     notify('已开始下载 ' + entry.name)
-    const result = await api.download({
+    const result = await withSession(() => api.download({
       sessionId: props.sessionId,
       transferId,
       remotePath: joinPath(entry.name),
       defaultName: entry.name,
-    })
+    }))
     if (!result || result.canceled) notify('已取消下载')
     else notify('已保存到 ' + result.savePath)
   } catch (error) {
@@ -515,7 +572,7 @@ function topLevelName(relative) {
 
 async function uploadPaths(paths) {
   if (!paths || !paths.length) return
-  if (connectState.value !== 'ready') { notify('文件会话尚未连接'); return }
+  if (connectState.value === 'connecting' || connectState.value === 'error') { notify('文件会话尚未连接'); return }
   if (fileBusy.value) { notify('正在处理上一个操作，请稍候'); return }
   fileBusy.value = true
   uploadScanning.value = true
@@ -582,7 +639,7 @@ async function startUpload(plan, strategy) {
     fileIndex: 0, fileCount: plan.files.length, transferred: 0, total: plan.totalBytes, done: false,
   })
   try {
-    await api.upload({
+    await withSession(() => api.upload({
       sessionId: props.sessionId,
       transferId,
       targetDir: filePath.value,
@@ -591,7 +648,7 @@ async function startUpload(plan, strategy) {
       strategy,
       overwrite: strategy === 'overwrite',
       prechecked: strategy !== 'resume',
-    })
+    }))
     const summary = []
     if (plan.files.length) summary.push(`已上传 ${plan.files.length} 个文件`)
     if (plan.dirs.length) summary.push(`目录 ${plan.dirs.length} 个`)
@@ -676,7 +733,7 @@ async function editFile(entry) {
   editorJump.value = ''
   editor.value = { open: true, path: joinPath(entry.name), name: entry.name, content: '', busy: true }
   try {
-    editor.value.content = await api.read(props.sessionId, joinPath(entry.name))
+    editor.value.content = await withSession(() => api.read(props.sessionId, joinPath(entry.name)))
     await nextTick()
     const textarea = editorTextarea.value
     if (textarea) {
@@ -696,7 +753,7 @@ async function editFile(entry) {
 async function saveEdit() {
   editor.value.busy = true
   try {
-    await api.write(props.sessionId, editor.value.path, editor.value.content)
+    await withSession(() => api.write(props.sessionId, editor.value.path, editor.value.content))
     editor.value.open = false
     notify('文件已保存')
     await loadFiles(filePath.value)
@@ -716,14 +773,14 @@ function confirmName() {
 }
 function newFolder() {
   askName('新建文件夹', '', async name => {
-    try { await api.mkdir(props.sessionId, joinPath(name)); await loadFiles(filePath.value) }
+    try { await withSession(() => api.mkdir(props.sessionId, joinPath(name))); await loadFiles(filePath.value) }
     catch (error) { notify(error.message || '新建失败') }
   })
 }
 function newFile() {
   askName('新建文件', '', async name => {
     try {
-      await api.createFile(props.sessionId, joinPath(name))
+      await withSession(() => api.createFile(props.sessionId, joinPath(name)))
       await loadFiles(filePath.value)
       editFile({ name, type: 'file' })
     } catch (error) {
@@ -733,7 +790,7 @@ function newFile() {
 }
 function renameEntry(entry) {
   askName('重命名', entry.name, async name => {
-    try { await api.rename(props.sessionId, joinPath(entry.name), joinPath(name)); await loadFiles(filePath.value) }
+    try { await withSession(() => api.rename(props.sessionId, joinPath(entry.name), joinPath(name))); await loadFiles(filePath.value) }
     catch (error) { notify(error.message || '重命名失败') }
   })
 }
@@ -746,7 +803,7 @@ async function confirmDelete() {
   if (!targets.length) return
   fileBusy.value = true
   try {
-    for (const entry of targets) await api.remove(props.sessionId, joinPath(entry.name), entry.type === 'dir')
+    for (const entry of targets) await withSession(() => api.remove(props.sessionId, joinPath(entry.name), entry.type === 'dir'))
     selectedNames.value = []
     await loadFiles(filePath.value)
     notify(`已删除 ${targets.length} 项`)
@@ -773,7 +830,7 @@ async function applyPerm() {
   dialog.busy = true
   dialog.error = ''
   try {
-    const result = await api.chmod(props.sessionId, dialog.path, parseInt(dialog.mode, 8), dialog.dir && dialog.recursive)
+    const result = await withSession(() => api.chmod(props.sessionId, dialog.path, parseInt(dialog.mode, 8), dialog.dir && dialog.recursive))
     permDialog.value = { ...permDialog.value, open: false }
     notify(result.count > 1 ? `权限已更新，共 ${result.count} 项` : '权限已更新')
     await loadFiles(filePath.value)
@@ -830,6 +887,12 @@ onMounted(() => {
   try { fileSudo.value = localStorage.getItem(localSudoKey()) === '1' } catch { fileSudo.value = false }
   try { showHidden.value = localStorage.getItem('shelldeck-show-hidden') === '1' } catch { showHidden.value = false }
   unsubscribers = [
+    window.shellDeck.on('sftp:closed', payload => {
+      if (disposed || payload.sessionId !== props.sessionId) return
+      if (reconnectPromise || connectState.value === 'connecting' || connectState.value === 'error') return
+      connectState.value = 'disconnected'
+      fileError.value = '文件连接已断开，操作时会自动重连'
+    }),
     window.shellDeck.on('transfer:progress', payload => {
       if (payload.sessionId !== props.sessionId) return
       upsertTransfer(payload)
@@ -850,6 +913,7 @@ onMounted(() => {
   connectFiles()
 })
 onBeforeUnmount(() => {
+  disposed = true
   window.removeEventListener('paste', handleWindowPaste, true)
   if (window.__shelldeckActiveFileSession === props.sessionId) window.__shelldeckActiveFileSession = ''
   unbindFileMenu()
@@ -879,19 +943,19 @@ onBeforeUnmount(() => {
         </div>
         <div v-else class="ssh-pathrow">
           <input ref="pathInputRef" v-model="filePathInput" class="ssh-pathinput" placeholder="输入路径后回车，例如 /etc/nginx" @keydown.enter.prevent="submitPath" @keydown.esc.prevent="cancelPathEdit" />
-          <button type="button" class="ssh-secondary" :disabled="fileBusy || connectState !== 'ready'" @click="submitPath">前往</button>
+          <button type="button" class="ssh-secondary" :disabled="sessionUnavailable" @click="submitPath">前往</button>
         </div>
       </div>
       <label class="ssh-sudo" title="用该账号的 sudo 权限打开文件管理，需要账号有 sudo 权限"><input type="checkbox" :checked="fileSudo" @change="toggleSudo" /><span>root 模式</span></label>
     </div>
     <div class="ssh-filebar">
       <button type="button" class="ssh-secondary" :disabled="!fileParent || fileBusy" @click="loadFiles(fileParent)">↑ 上一级</button>
-      <button type="button" class="ssh-secondary" :disabled="fileBusy || connectState !== 'ready'" @click="loadFiles(filePath)">刷新</button>
-      <button type="button" class="ssh-primary" :disabled="fileBusy || connectState !== 'ready'" @click="pickUpload">上传</button>
-      <button type="button" class="ssh-secondary" :disabled="fileBusy || connectState !== 'ready'" @click="pickFolder">上传文件夹</button>
-      <button type="button" class="ssh-secondary" :disabled="fileBusy || connectState !== 'ready'" @click="newFile">新建文件</button>
-      <button type="button" class="ssh-secondary" :disabled="fileBusy || connectState !== 'ready'" @click="newFolder">新建文件夹</button>
-      <button type="button" class="ssh-secondary" :disabled="!filePath || fileBusy || connectState !== 'ready'" @click="openPerm(null)">本目录权限</button>
+      <button type="button" class="ssh-secondary" :disabled="sessionUnavailable" @click="loadFiles(filePath)">刷新</button>
+      <button type="button" class="ssh-primary" :disabled="sessionUnavailable" @click="pickUpload">上传</button>
+      <button type="button" class="ssh-secondary" :disabled="sessionUnavailable" @click="pickFolder">上传文件夹</button>
+      <button type="button" class="ssh-secondary" :disabled="sessionUnavailable" @click="newFile">新建文件</button>
+      <button type="button" class="ssh-secondary" :disabled="sessionUnavailable" @click="newFolder">新建文件夹</button>
+      <button type="button" class="ssh-secondary" :disabled="!filePath || sessionUnavailable" @click="openPerm(null)">本目录权限</button>
       <label class="ssh-hidden-toggle"><input v-model="showHidden" type="checkbox" />显示隐藏文件</label>
       <span class="ssh-draghint">可拖文件进列表上传</span>
     </div>
@@ -911,13 +975,13 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
-    <p v-if="fileError" class="ssh-error">{{ fileError }} <button v-if="connectState === 'error'" type="button" class="ssh-link" @click="connectFiles()">重新连接</button></p>
+    <p v-if="fileError" class="ssh-error">{{ fileError }} <button v-if="connectState === 'error' || connectState === 'disconnected'" type="button" class="ssh-link" @click="recoverSession">重新连接</button></p>
     <div class="ssh-filetablewrap" @dragenter.prevent="onFileDragEnter" @dragover.prevent="onFileDragEnter" @dragleave.prevent="onFileDragLeave" @drop.prevent="onFileDrop" @contextmenu.prevent="openFileMenu($event, null)">
       <table class="ssh-filetable">
         <thead><tr><th>名称</th><th>大小</th><th>修改时间</th><th>权限</th><th></th></tr></thead>
         <tbody>
           <tr v-if="connectState !== 'ready'">
-            <td colspan="5" class="ssh-fileempty">{{ connectState === 'connecting' ? '正在连接…' : '文件会话未连接' }}</td>
+            <td colspan="5" class="ssh-fileempty">{{ connectState === 'connecting' ? '正在连接…' : connectState === 'disconnected' ? '连接已断开，操作时将自动重连' : '文件会话未连接' }}</td>
           </tr>
           <tr v-else-if="fileBusy && !sortedEntries.length"><td colspan="5" class="ssh-fileempty">正在读取…</td></tr>
           <tr v-else-if="!sortedEntries.length"><td colspan="5" class="ssh-fileempty">{{ hiddenCount && !showHidden ? '目录只有隐藏项，勾选“显示隐藏文件”查看' : '目录为空' }}</td></tr>
