@@ -12,7 +12,7 @@ const props = defineProps({
   subtitle: { type: String, default: '' },
   scale: { type: Number, default: 1 },
 })
-const emit = defineEmits(['manage-commands', 'notice'])
+const emit = defineEmits(['manage-commands', 'notice', 'server-updated'])
 
 const host = ref(null)
 const state = ref('connecting')
@@ -32,6 +32,8 @@ const paramError = ref('')
 const sudoState = ref('idle')
 const terminalMenu = ref(null)
 const hasSelection = ref(false)
+const passwordPrompt = ref({ open: false, password: '', save: true, error: '' })
+const passwordInput = ref(null)
 let terminal = null
 let fit = null
 let observer = null
@@ -39,6 +41,11 @@ let unsubscribers = []
 let sudoTimer = 0
 let sudoDecoder = null
 let sudoBuffer = ''
+let reconnecting = false
+let pendingInput = ''
+let disposed = false
+let passwordOverride = ''
+let savePasswordOnConnect = false
 
 const selected = computed(() => props.commands.find(command => command.id === selectedCommand.value))
 const selectedLabel = computed(() => commandLabel(selected.value))
@@ -208,6 +215,7 @@ onMounted(() => mount())
 onBeforeUnmount(() => dispose())
 
 async function mount() {
+  disposed = false
   const [{ Terminal }, { FitAddon }] = await Promise.all([import('@xterm/xterm'), import('@xterm/addon-fit')])
   if (!host.value) return
   terminal = new Terminal({
@@ -232,9 +240,7 @@ async function mount() {
   })
   fitTerminal()
   terminal.focus()
-  terminal.onData(data => {
-    if (state.value === 'ready') window.shellDeck.terminal.input(props.sessionId, data)
-  })
+  terminal.onData(data => handleTerminalInput(data))
   terminal.onResize(({ cols, rows }) => sendResize(cols, rows))
   terminal.onSelectionChange(() => { hasSelection.value = terminal?.hasSelection() || false })
   observer = new ResizeObserver(() => fitTerminal())
@@ -245,20 +251,52 @@ async function mount() {
 function plainServer(server) {
   return JSON.parse(JSON.stringify(server || {}))
 }
-function connect() {
+function terminalServer() {
+  const server = plainServer(props.server)
+  if (server.authType !== 'key' && passwordOverride) server.password = passwordOverride
+  return server
+}
+function openConnection() {
   state.value = 'connecting'
   error.value = ''
   resetSudo()
   subscribe()
   window.shellDeck.terminal.open({
     sessionId: props.sessionId,
-    server: plainServer(props.server),
+    server: terminalServer(),
     cols: terminal?.cols || 80,
     rows: terminal?.rows || 24,
   }).catch(err => {
+    if (disposed) return
+    reconnecting = false
+    pendingInput = ''
     error.value = err.message || '连接失败'
     state.value = 'error'
   })
+}
+function connect() {
+  reconnecting = false
+  pendingInput = ''
+  openConnection()
+}
+function requestReconnect(data = '') {
+  if (disposed || state.value === 'error') return
+  if (data) pendingInput += String(data)
+  if (reconnecting || state.value === 'connecting') return
+  reconnecting = true
+  openConnection()
+}
+function handleTerminalInput(data) {
+  if (!data) return
+  if (state.value === 'ready') {
+    window.shellDeck.terminal.input(props.sessionId, data).catch(() => {})
+    return
+  }
+  if (state.value === 'disconnected' || state.value === 'closed') {
+    requestReconnect(data)
+    return
+  }
+  if (state.value === 'connecting' && reconnecting) pendingInput += String(data)
 }
 
 function subscribe() {
@@ -270,22 +308,53 @@ function subscribe() {
       watchSudoOutput(payload.data)
     }),
     window.shellDeck.on('terminal:ready', payload => {
-      if (payload.sessionId !== props.sessionId) return
+      if (disposed || payload.sessionId !== props.sessionId) return
+      const resumed = Boolean(reconnecting)
+      reconnecting = false
       state.value = 'ready'
       fitTerminal()
       sendResize(terminal?.cols || 80, terminal?.rows || 24)
       terminal?.focus()
+      if (resumed) {
+        terminal?.write('\r\n\x1b[32m[连接已恢复]\x1b[0m\r\n')
+        const buffered = pendingInput
+        pendingInput = ''
+        if (buffered) window.shellDeck.terminal.input(props.sessionId, buffered).catch(() => {})
+      }
+      if (savePasswordOnConnect && passwordOverride) {
+        savePasswordOnConnect = false
+        const updated = { ...plainServer(props.server), password: passwordOverride }
+        window.shellDeck.servers.save(updated)
+          .then(() => {
+            emit('server-updated', updated)
+            emit('notice', '新密码已保存')
+          })
+          .catch(error => emit('notice', '密码保存失败：' + (error.message || error)))
+      }
     }),
     window.shellDeck.on('terminal:closed', payload => {
-      if (payload.sessionId !== props.sessionId) return
+      if (disposed || payload.sessionId !== props.sessionId) return
+      reconnecting = false
       resetSudo()
-      if (state.value !== 'error') state.value = 'closed'
+      if (state.value !== 'error') {
+        if (state.value === 'ready') terminal?.write('\r\n\x1b[33m[连接已断开，输入任意内容将自动重连]\x1b[0m\r\n')
+        state.value = 'disconnected'
+      }
     }),
     window.shellDeck.on('terminal:error', payload => {
-      if (payload.sessionId !== props.sessionId) return
+      if (disposed || payload.sessionId !== props.sessionId) return
+      reconnecting = false
+      pendingInput = ''
       resetSudo()
       error.value = payload.message || '连接失败'
       state.value = 'error'
+      if (props.server.authType !== 'key' && /认证失败|账号或密码/.test(error.value)) {
+        passwordPrompt.value = { open: true, password: '', save: true, error: '' }
+        nextTick(() => {
+          passwordInput.value?.focus()
+          passwordInput.value?.select?.()
+        })
+      }
     }),
   ]
 }
@@ -351,10 +420,31 @@ function menuClear() {
 }
 
 function reconnect() {
-  window.shellDeck.terminal.close(props.sessionId).catch(() => {})
-  connect()
+  if (disposed) return
+  pendingInput = ''
+  reconnecting = true
+  openConnection()
+}
+function cancelPassword() {
+  passwordPrompt.value = { open: false, password: '', save: true, error: '' }
+}
+function submitPassword() {
+  const password = passwordPrompt.value.password
+  if (!password) {
+    passwordPrompt.value = { ...passwordPrompt.value, error: '请输入密码' }
+    return
+  }
+  passwordOverride = password
+  savePasswordOnConnect = Boolean(passwordPrompt.value.save)
+  passwordPrompt.value = { open: false, password: '', save: true, error: '' }
+  reconnect()
 }
 function dispose() {
+  disposed = true
+  reconnecting = false
+  pendingInput = ''
+  savePasswordOnConnect = false
+  passwordPrompt.value = { open: false, password: '', save: true, error: '' }
   resetSudo()
   unbindTerminalMenu()
   closeTerminalMenu()
@@ -370,8 +460,10 @@ function sendResize(cols, rows) {
   if (state.value === 'ready') window.shellDeck.terminal.resize(props.sessionId, cols, rows).catch(() => {})
 }
 function sendKey(data) {
-  if (state.value !== 'ready') { emit('notice', '终端尚未连接'); return }
-  window.shellDeck.terminal.input(props.sessionId, data).catch(() => {})
+  if (state.value === 'ready') window.shellDeck.terminal.input(props.sessionId, data).catch(() => {})
+  else if (state.value === 'disconnected' || state.value === 'closed') requestReconnect(data)
+  else if (state.value === 'connecting' && reconnecting) pendingInput += String(data)
+  else emit('notice', '终端尚未连接')
   terminal?.focus()
 }
 function clearSudoTimer() {
@@ -549,10 +641,10 @@ function confirmParameters() {
         </Teleport>
       </div>
       <div ref="host" class="pv-terminal" @contextmenu.prevent="openTerminalMenu($event)">
-        <div v-if="state !== 'ready'" class="pv-terminal-mask">
+        <div v-if="state !== 'ready'" class="pv-terminal-mask" @pointerdown.self="state === 'disconnected' ? reconnect() : null">
           <template v-if="state === 'connecting'"><span>正在连接…</span><small>最多等待 15 秒</small></template>
           <template v-else-if="state === 'error'"><span class="pv-terminal-error">{{ error }}</span><button class="pv-linkbtn" @click="reconnect">重试</button></template>
-          <template v-else-if="state === 'closed'"><span>连接已断开</span><button class="pv-linkbtn" @click="reconnect">重新连接</button></template>
+          <template v-else-if="state === 'closed' || state === 'disconnected'"><span>连接已断开</span><small>输入任意内容将自动重连</small><button class="pv-linkbtn" @click="reconnect">立即重连</button></template>
         </div>
       </div>
     </section>
@@ -577,6 +669,22 @@ function confirmParameters() {
           <div class="um-dialog-actions">
             <button type="button" @click="closeParameters">取消</button>
             <button type="button" class="um-primary" @click="confirmParameters">执行</button>
+          </div>
+        </section>
+      </div>
+      <div v-if="passwordPrompt.open" class="um-overlay ssh-password-overlay">
+        <section class="um-dialog ssh-password-dialog" role="dialog" aria-modal="true">
+          <button class="um-close" aria-label="关闭" @click="cancelPassword">×</button>
+          <h2>输入 SSH 密码</h2>
+          <p class="ssh-filedir">{{ server.username }}@{{ server.host }}:{{ server.port }}</p>
+          <label>密码
+            <input ref="passwordInput" v-model="passwordPrompt.password" type="password" autocomplete="off" @keydown.enter.prevent="submitPassword" />
+          </label>
+          <label class="um-check"><input v-model="passwordPrompt.save" type="checkbox" />连接成功后保存到服务器</label>
+          <p v-if="passwordPrompt.error" class="form-error">{{ passwordPrompt.error }}</p>
+          <div class="um-dialog-actions">
+            <button type="button" @click="cancelPassword">取消</button>
+            <button type="button" class="um-primary" @click="submitPassword">连接</button>
           </div>
         </section>
       </div>

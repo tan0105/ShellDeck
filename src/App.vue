@@ -466,6 +466,7 @@ async function restoreDatabase() {
       @toggle-theme="toggleTheme"
       @open-update="openUpdateDialog"
       @notice="showToast"
+      @server-updated="loadServers"
       @new-server="openNewServer"
       @edit-server="openEditServer"
       @copy-server="copyServer"

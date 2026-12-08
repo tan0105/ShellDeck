@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 
 const props = defineProps({
   sessionId: { type: String, required: true },
@@ -31,6 +31,20 @@ const editor = ref({ open: false, path: '', name: '', content: '', busy: false }
 const editorJump = ref('')
 const editorTextarea = ref(null)
 const editorGutter = ref(null)
+const viewer = ref({ open: false, path: '', name: '', busy: false, size: 0 })
+const viewerLines = shallowRef([])
+const viewerViewport = ref(null)
+const viewerQuery = ref('')
+const viewerMatch = ref(-1)
+const viewerStart = ref(0)
+const viewerEnd = ref(0)
+const viewerLoadedStart = ref(0)
+const viewerLoadedEnd = ref(0)
+const viewerLoadingEarlier = ref(false)
+let viewerFrame = 0
+const VIEWER_LINE_HEIGHT = 21
+const VIEWER_WHOLE_SIZE = 20 * 1024 * 1024
+const VIEWER_CHUNK_SIZE = 2 * 1024 * 1024
 const nameDialog = ref({ open: false, title: '', value: '', action: null })
 const deleteTargets = ref([])
 const permDialog = ref({ open: false, path: '', name: '', dir: false, current: '', mode: '', recursive: false, busy: false, error: '' })
@@ -47,6 +61,8 @@ let pasteTimer = 0
 let reconnectPromise = null
 let disposed = false
 const SESSION_LOST = '文件会话已断开，请重新打开'
+const MAX_EDIT_CHARS = 2 * 1024 * 1024
+const TOO_LARGE = '文件超过 2 MB，不能在线编辑，请下载后查看'
 
 const fileParent = computed(() => {
   if (!filePath.value || filePath.value === '/') return ''
@@ -138,15 +154,10 @@ function selectEntry(entry, event = {}) {
 function isTextTarget(target) {
   return target instanceof Element && Boolean(target.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]'))
 }
-function pasteLocalFiles(files) {
-  const paths = files.map(file => {
+function localFilePaths(files) {
+  return files.map(file => {
     try { return window.shellDeck.getPathForFile(file) } catch { return '' }
   }).filter(Boolean)
-  if (!paths.length) {
-    notify('剪贴板中没有可上传的本地文件')
-    return
-  }
-  uploadPaths(paths)
 }
 function handleFileKeydown(event) {
   if (isTextTarget(event.target)) return
@@ -173,14 +184,24 @@ function handleFileKeydown(event) {
     pasteTimer = setTimeout(() => { pasteTimer = 0; pasteClipboard() }, 120)
   }
 }
-function handleFilePaste(event) {
+async function handleFilePaste(event) {
   if (isTextTarget(event.target)) return
-  const files = Array.from(event.clipboardData?.files || [])
-  if (files.length) {
+  const types = Array.from(event.clipboardData?.types || [])
+  if (types.includes('Files')) {
     event.preventDefault()
     clearTimeout(pasteTimer)
     pasteTimer = 0
-    pasteLocalFiles(files)
+    const eventPaths = localFilePaths(Array.from(event.clipboardData?.files || []))
+    let paths = eventPaths
+    try {
+      const nativePaths = await window.shellDeck.clipboard.readFilePaths()
+      if (nativePaths?.length) paths = nativePaths
+    } catch { /* Fall back to the paste event paths. */ }
+    if (!paths.length) {
+      notify('剪贴板中没有可上传的本地文件')
+      return
+    }
+    await uploadPaths(paths)
     return
   }
   if (clipboard.value) {
@@ -515,7 +536,7 @@ async function enterEntry(entry) {
   try {
     const target = await withSession(() => api.resolveLink(props.sessionId, joinPath(entry.name)))
     if (target.type === 'dir') loadFiles(joinPath(entry.name))
-    else editFile(entry)
+    else openFile({ ...entry, size: target.size ?? entry.size })
   } catch (error) {
     notify('无法打开符号链接：' + (error.message || error))
   }
@@ -710,6 +731,8 @@ async function onFileDrop(event) {
 
 const editorLineCount = computed(() => String(editor.value.content || '').split('\n').length)
 const editorLineNumbers = computed(() => Array.from({ length: editorLineCount.value }, (_, index) => index + 1).join('\n'))
+const viewerVisibleLines = computed(() => viewerLines.value.slice(viewerStart.value, viewerEnd.value))
+const viewerTotalHeight = computed(() => Math.max(1, viewerLines.value.length) * VIEWER_LINE_HEIGHT)
 
 function syncEditorScroll() {
   if (editorGutter.value && editorTextarea.value) editorGutter.value.scrollTop = editorTextarea.value.scrollTop
@@ -729,11 +752,149 @@ function jumpEditorLine() {
   editorJump.value = ''
 }
 
+function fileActionLabel(entry) {
+  return Number(entry.size) > MAX_EDIT_CHARS ? '查看' : '编辑'
+}
+function openFile(entry) {
+  if (Number(entry.size) > MAX_EDIT_CHARS) previewFile(entry)
+  else editFile(entry)
+}
+function syncViewerRange() {
+  const box = viewerViewport.value
+  if (!box) return
+  const start = Math.max(0, Math.floor(box.scrollTop / VIEWER_LINE_HEIGHT) - 12)
+  const count = Math.ceil(box.clientHeight / VIEWER_LINE_HEIGHT) + 24
+  viewerStart.value = start
+  viewerEnd.value = Math.min(viewerLines.value.length, start + count)
+}
+function onViewerScroll() {
+  if (viewerFrame) return
+  viewerFrame = requestAnimationFrame(() => {
+    viewerFrame = 0
+    syncViewerRange()
+    const box = viewerViewport.value
+    if (box && box.scrollTop < 24 && viewerLoadedStart.value > 0 && !viewerLoadingEarlier.value) loadEarlierViewer()
+  })
+}
+async function loadEarlierViewer() {
+  if (viewerLoadingEarlier.value || viewerLoadedStart.value <= 0 || viewer.busy) return
+  const previousStart = viewerLoadedStart.value
+  const offset = Math.max(0, previousStart - VIEWER_CHUNK_SIZE)
+  viewerLoadingEarlier.value = true
+  try {
+    const data = await withSession(() => api.readRange(props.sessionId, viewer.value.path, {
+      offset,
+      length: previousStart - offset,
+      alignStart: true,
+    }))
+    let content = String(data.content || '')
+    if (content.endsWith('\n')) content = content.slice(0, -1)
+    const added = content ? content.split('\n') : []
+    const box = viewerViewport.value
+    viewerLines.value = [...added, ...viewerLines.value]
+    viewerLoadedStart.value = Number(data.start) || 0
+    viewerLoadedEnd.value = Number(data.end) || viewerLoadedEnd.value
+    await nextTick()
+    if (box) box.scrollTop += added.length * VIEWER_LINE_HEIGHT
+    syncViewerRange()
+  } catch (error) {
+    notify(error.message || '加载更早内容失败')
+  } finally {
+    viewerLoadingEarlier.value = false
+  }
+}
+function scrollViewerTop() {
+  if (viewerViewport.value) viewerViewport.value.scrollTop = 0
+  syncViewerRange()
+  if (viewerLoadedStart.value > 0) loadEarlierViewer()
+}
+function scrollViewerBottom() {
+  if (viewerViewport.value) viewerViewport.value.scrollTop = viewerTotalHeight.value
+  syncViewerRange()
+}
+function searchViewer() {
+  const query = viewerQuery.value.trim().toLowerCase()
+  if (!query || !viewerLines.value.length) {
+    viewerMatch.value = -1
+    return
+  }
+  const total = viewerLines.value.length
+  const from = viewerMatch.value >= 0 ? viewerMatch.value + 1 : 0
+  let found = -1
+  for (let step = 0; step < total; step += 1) {
+    const index = (from + step) % total
+    if (viewerLines.value[index].toLowerCase().includes(query)) {
+      found = index
+      break
+    }
+  }
+  viewerMatch.value = found
+  if (found < 0) {
+    notify('未找到：' + viewerQuery.value.trim())
+    return
+  }
+  const box = viewerViewport.value
+  if (box) box.scrollTop = Math.max(0, found * VIEWER_LINE_HEIGHT - box.clientHeight / 2)
+  syncViewerRange()
+}
+function closeViewer() {
+  if (viewerFrame) {
+    cancelAnimationFrame(viewerFrame)
+    viewerFrame = 0
+  }
+  viewer.value = { open: false, path: '', name: '', busy: false, size: 0 }
+  viewerLines.value = []
+  viewerQuery.value = ''
+  viewerMatch.value = -1
+  viewerStart.value = 0
+  viewerEnd.value = 0
+  viewerLoadedStart.value = 0
+  viewerLoadedEnd.value = 0
+  viewerLoadingEarlier.value = false
+}
+async function previewFile(entry) {
+  closeViewer()
+  viewer.value = { open: true, path: joinPath(entry.name), name: entry.name, busy: true, size: Number(entry.size) || 0 }
+  try {
+    const info = await withSession(() => api.previewInfo(props.sessionId, joinPath(entry.name)))
+    const size = Number(info.size) || 0
+    viewer.value = { ...viewer.value, size }
+    if (size <= VIEWER_WHOLE_SIZE) {
+      const data = await withSession(() => api.readPreview(props.sessionId, joinPath(entry.name)))
+      viewerLines.value = String(data.content || '').split('\n')
+      viewerLoadedStart.value = 0
+      viewerLoadedEnd.value = Number(data.size) || size
+    } else {
+      const length = Math.min(VIEWER_CHUNK_SIZE, size)
+      const data = await withSession(() => api.readRange(props.sessionId, joinPath(entry.name), {
+        offset: size - length,
+        length,
+        alignStart: true,
+      }))
+      viewerLines.value = String(data.content || '').split('\n')
+      viewerLoadedStart.value = Number(data.start) || 0
+      viewerLoadedEnd.value = Number(data.end) || size
+    }
+    viewer.value = { ...viewer.value, busy: false }
+    await nextTick()
+    if (/\.log$/i.test(entry.name) && viewerViewport.value) viewerViewport.value.scrollTop = viewerTotalHeight.value
+    syncViewerRange()
+  } catch (error) {
+    closeViewer()
+    notify(error.message || '读取失败')
+  }
+}
 async function editFile(entry) {
+  if (Number(entry.size) > MAX_EDIT_CHARS) {
+    previewFile(entry)
+    return
+  }
   editorJump.value = ''
   editor.value = { open: true, path: joinPath(entry.name), name: entry.name, content: '', busy: true }
   try {
-    editor.value.content = await withSession(() => api.read(props.sessionId, joinPath(entry.name)))
+    const content = await withSession(() => api.read(props.sessionId, joinPath(entry.name)))
+    if (content.length > MAX_EDIT_CHARS) throw new Error(TOO_LARGE)
+    editor.value.content = content
     await nextTick()
     const textarea = editorTextarea.value
     if (textarea) {
@@ -914,6 +1075,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   disposed = true
+  closeViewer()
   window.removeEventListener('paste', handleWindowPaste, true)
   if (window.__shelldeckActiveFileSession === props.sessionId) window.__shelldeckActiveFileSession = ''
   unbindFileMenu()
@@ -992,7 +1154,7 @@ onBeforeUnmount(() => {
             <td class="ssh-filemode" :title="entry.modeText || ''">{{ modeText(entry) }}</td>
             <td class="ssh-fileactions">
               <button v-if="entry.type !== 'dir'" type="button" class="ssh-link" @click="downloadFile(entry)">下载</button>
-              <button v-if="entry.type === 'file'" type="button" class="ssh-link" @click="editFile(entry)">编辑</button>
+              <button v-if="entry.type === 'file'" type="button" class="ssh-link" @click="openFile(entry)">{{ fileActionLabel(entry) }}</button>
               <button type="button" class="ssh-link" @click="openPerm(entry)">权限</button>
               <button type="button" class="ssh-link" @click="renameEntry(entry)">重命名</button>
               <button type="button" class="ssh-link danger" @click.stop="requestDelete([entry])">删除</button>
@@ -1021,7 +1183,7 @@ onBeforeUnmount(() => {
         <div class="context-menu-head">{{ fileMenu.entry ? fileMenu.entry.name : (filePath || '/') }}</div>
         <template v-if="fileMenu.entry">
           <button v-if="fileMenu.entry.type === 'dir' || fileMenu.entry.type === 'link'" type="button" @click="enterEntry(fileMenu.entry); closeFileMenu()">打开</button>
-          <button v-else-if="fileMenu.entry.type === 'file'" type="button" @click="editFile(fileMenu.entry); closeFileMenu()">编辑</button>
+          <button v-else-if="fileMenu.entry.type === 'file'" type="button" @click="openFile(fileMenu.entry); closeFileMenu()">{{ fileActionLabel(fileMenu.entry) }}</button>
           <button v-if="fileMenu.entry.type !== 'dir'" type="button" @click="downloadFile(fileMenu.entry); closeFileMenu()">下载</button>
           <div class="context-menu-sep"></div>
           <button type="button" :disabled="fileBusy" @click="copyEntry(fileMenu.entry, 'copy')">复制</button>
@@ -1112,6 +1274,39 @@ onBeforeUnmount(() => {
           <div class="um-dialog-actions">
             <button type="button" @click="editor.open = false">取消</button>
             <button type="button" class="um-primary" :disabled="editor.busy" @click="saveEdit">{{ editor.busy ? '保存中…' : '保存' }}</button>
+          </div>
+        </section>
+      </div>
+
+      <div v-if="viewer.open" class="um-overlay">
+        <section class="um-dialog large-viewer-dialog" role="dialog" aria-modal="true">
+          <button class="um-close" aria-label="关闭" @click="closeViewer">×</button>
+          <h2>查看 · {{ viewer.name }}</h2>
+          <div class="large-viewer-head">
+            <p class="ssh-filedir">{{ viewer.path }} · {{ viewerLines.length }} 行 · {{ formatSize(viewer.size) }} · 已加载 {{ formatSize(viewerLoadedEnd - viewerLoadedStart) }} · 只读</p>
+            <div class="large-viewer-tools">
+              <input v-model="viewerQuery" placeholder="查找已加载内容" @keydown.enter.prevent="searchViewer" />
+              <button type="button" @click="searchViewer">查找</button>
+              <button type="button" :disabled="viewerLoadingEarlier || viewerLoadedStart <= 0" @click="loadEarlierViewer">{{ viewerLoadingEarlier ? '加载中…' : '加载更早' }}</button>
+              <button type="button" @click="scrollViewerTop">顶部</button>
+              <button type="button" @click="scrollViewerBottom">末尾</button>
+              <span v-if="viewerMatch >= 0">第 {{ viewerMatch + 1 }} 行</span>
+            </div>
+          </div>
+          <div v-if="viewer.busy" class="large-viewer-loading">正在读取文件…</div>
+          <div v-else ref="viewerViewport" class="large-viewer" @scroll="onViewerScroll">
+            <div class="large-viewer-spacer" :style="{ height: viewerTotalHeight + 'px' }">
+              <div class="large-viewer-lines" :style="{ transform: `translateY(${viewerStart * VIEWER_LINE_HEIGHT}px)` }">
+                <div v-for="(line, index) in viewerVisibleLines" :key="viewerStart + index" class="large-viewer-line" :class="{ match: viewerStart + index === viewerMatch }">
+                  <span class="large-viewer-no">{{ viewerStart + index + 1 }}</span>
+                  <span class="large-viewer-text">{{ line || ' ' }}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="um-dialog-actions">
+            <span class="large-viewer-hint">只读预览；日志默认显示末尾，向上滚动会自动加载更早内容，查找范围为已加载部分。</span>
+            <button type="button" @click="closeViewer">关闭</button>
           </div>
         </section>
       </div>

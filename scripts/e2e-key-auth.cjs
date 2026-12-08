@@ -22,9 +22,22 @@ async function main() {
   const clientPem = client.private
   const allowed = utils.parseKey(client.public)
   const allowedKey = Array.isArray(allowed) ? allowed[0] : allowed
+  const clients = new Set()
+  let connectionCount = 0
 
   const server = new Server({ hostKeys: [hostPem] }, clientConn => {
+    connectionCount += 1
+    clients.add(clientConn)
+    clientConn.on('close', () => clients.delete(clientConn))
     clientConn.on('authentication', ctx => {
+      if (ctx.username === 'closefail') {
+        try { clientConn._sock.destroy() } catch { clientConn.end() }
+        return
+      }
+      if (ctx.method === 'password' && ctx.username === 'pwuser' && ctx.password === 'goodpw') {
+        ctx.accept()
+        return
+      }
       if (ctx.method === 'publickey' && ctx.username === 'tester') {
         console.log('[auth]', ctx.method, ctx.username, Boolean(ctx.signature), ctx.hashAlgo)
         if (!ctx.signature) return ctx.accept()
@@ -145,6 +158,19 @@ async function main() {
     await waitText(page, '.termtile .xterm-rows', 'key-shell ready')
     log('ssh key authentication ok')
 
+    const connectionsBeforeDrop = connectionCount
+    for (const connection of clients) {
+      try { connection._sock.destroy() } catch { connection.end() }
+    }
+    await page.waitForFunction(() => document.querySelector('.termtile .pv-terminal-mask')?.textContent.includes('输入任意内容将自动重连'), null, { timeout: 10000 })
+    await page.screenshot({ path: path.join(root, 'screenshots', 'terminal-disconnected.png') })
+    await page.locator('.termtile .xterm-helper-textarea').focus()
+    await page.keyboard.type('echo TERM_RECONNECT')
+    await page.keyboard.press('Enter')
+    await waitText(page, '.termtile .xterm-rows', 'TERM_RECONNECT')
+    if (connectionCount <= connectionsBeforeDrop) throw new Error('terminal input did not reconnect')
+    log('terminal input auto reconnect ok')
+
     await page.locator('button.ssh-newserver').click()
     await page.waitForSelector('.sd-dialog')
     const knownTag = page.locator('.sd-tag', { hasText: '密钥测试' }).first()
@@ -154,6 +180,44 @@ async function main() {
     if (!knownActive) throw new Error('known tag selection failed')
     await page.locator('.sd-dialog .um-close').click()
     log('known tag selection ok')
+
+    async function openPasswordTerminal(name, username, password) {
+      await page.locator('button.ssh-newserver').click()
+      await page.waitForSelector('.sd-dialog')
+      const fields = page.locator('.sd-dialog input')
+      await fields.nth(0).fill(name)
+      await fields.nth(1).fill('127.0.0.1')
+      await fields.nth(2).fill(String(port))
+      await fields.nth(3).fill(username)
+      await fields.nth(4).fill(password)
+      await page.locator('.sd-dialog .um-primary').click()
+      const row = page.locator('.ssh-serverrow', { hasText: name }).first()
+      await row.waitFor({ state: 'visible' })
+      await row.click({ button: 'right' })
+      await page.locator('.server-menu button', { hasText: '打开终端' }).click()
+      return page.locator('.termtile', { hasText: name }).first()
+    }
+
+    const closeFailTile = await openPasswordTerminal('直断测试', 'closefail', 'wrong')
+    await closeFailTile.locator('.pv-terminal-mask').waitFor({ state: 'visible', timeout: 10000 })
+    await closeFailTile.locator('.pv-terminal-mask').getByText('连接已关闭，请检查账号、密码或服务器设置').waitFor({ state: 'visible' })
+    if (!(await closeFailTile.getByRole('button', { name: '重试' }).isVisible())) throw new Error('close failure retry button missing')
+    log('terminal close failure shows message and retry')
+
+    const authFailTile = await openPasswordTerminal('密码重试测试', 'pwuser', 'bad')
+    const passwordDialog = page.locator('.ssh-password-dialog')
+    await passwordDialog.waitFor({ state: 'visible', timeout: 10000 })
+    if (!(await passwordDialog.locator('input[type=checkbox]').isChecked())) throw new Error('save password should be checked by default')
+    await page.screenshot({ path: path.join(root, 'screenshots', 'terminal-password-prompt.png') })
+    await passwordDialog.locator('input[type=password]').fill('goodpw')
+    await passwordDialog.getByRole('button', { name: '连接' }).click()
+    await passwordDialog.waitFor({ state: 'detached', timeout: 10000 })
+    await authFailTile.locator('.xterm-rows').filter({ hasText: 'key-shell ready' }).waitFor({ state: 'visible', timeout: 15000 })
+    await page.waitForFunction(async () => {
+      const saved = await window.shellDeck.servers.list()
+      return saved.some(server => server.name === '密码重试测试' && server.password === 'goodpw')
+    }, null, { timeout: 10000 })
+    log('terminal password retry and save ok')
   } finally {
     await app.close().catch(() => {})
     await new Promise(resolve => server.close(resolve))

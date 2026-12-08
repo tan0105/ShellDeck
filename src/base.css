@@ -402,7 +402,23 @@
 .ssh-editor-lines{flex:none;margin:0;padding:12px 9px;min-width:52px;overflow:hidden;background:#f7f9fc;border-right:1px solid #eef1f5;color:#9aa6b8;font:13px/1.65 ui-monospace,Consolas,monospace;text-align:right;user-select:none;white-space:pre}
 .ssh-editor{flex:1;min-width:0;min-height:0;height:auto;align-self:stretch;border:0;border-radius:0;padding:12px;font:13px/1.65 ui-monospace,Consolas,monospace;outline:none;resize:none;color:#202b3c;background:transparent;white-space:pre;overflow:auto}
 .ssh-editor:focus{box-shadow:none}
+.large-viewer-dialog{width:min(1100px,calc(100vw - 24px));height:min(86vh,900px);max-height:90vh;display:flex;flex-direction:column}
+.large-viewer-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:2px 0 8px;flex-wrap:wrap}
+.large-viewer-head .ssh-filedir{margin:0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.large-viewer-tools{display:flex;align-items:center;gap:5px;font-size:11px;color:#8b96a6;flex-wrap:wrap}
+.large-viewer-tools input{width:170px;height:27px;border:1px solid #e4e8ef;border-radius:5px;padding:0 8px;font-size:11px;outline:none;background:#fff;color:#202b3c}
+.large-viewer-tools button{height:27px;border:1px solid #e3e8f0;border-radius:5px;background:#fff;color:#56637a;padding:0 9px;font-size:10px;cursor:pointer;font-family:inherit}
+.large-viewer-loading{flex:1;min-height:320px;display:grid;place-items:center;border:1px solid #e4e8ef;border-radius:7px;color:#8b96a6;font-size:12px}
+.large-viewer{flex:1;min-height:320px;overflow:auto;border:1px solid #e4e8ef;border-radius:7px;background:#fff;color:#202b3c;font:12px/21px ui-monospace,Consolas,monospace}
+.large-viewer-spacer{position:relative;min-width:100%}
+.large-viewer-lines{position:absolute;top:0;left:0;min-width:100%;width:max-content}
+.large-viewer-line{display:flex;height:21px;min-width:100%;align-items:center;line-height:21px;white-space:pre}
+.large-viewer-line.match{background:#fff1b8}
+.large-viewer-no{flex:none;width:62px;padding-right:9px;text-align:right;color:#9aa6b8;background:#f7f9fc;border-right:1px solid #eef1f5;user-select:none}
+.large-viewer-text{flex:none;padding:0 12px;white-space:pre}
+.large-viewer-hint{margin-right:auto;font-size:10.5px;color:#98a2b1;line-height:1.5}
 .ssh-name-dialog{width:min(420px,calc(100vw - 32px))}
+.ssh-password-dialog{width:min(400px,calc(100vw - 32px))}
 .ssh-nameinput{width:100%;height:38px;border:1px solid #e4e8ef;border-radius:6px;padding:0 10px;font-size:13px;outline:none;margin:4px 0 6px}
 .ssh-deletemsg{font-size:12px;color:#8d98a8;line-height:1.7;margin:0}
 @media(max-width:900px){.ssh-bridgebar{align-items:flex-start}.ssh-filetable th:nth-child(3),.ssh-filetable td:nth-child(3){display:none}}
@@ -425,7 +441,9 @@
   .pv-terminal-dialog{width:100vw;height:100vh;max-height:100vh;border-radius:0;display:flex;flex-direction:column}
   .pv-terminal-dialog .pv-terminal{height:auto;flex:1;min-height:200px}
   .pv-terminal-dialog .um-dialog-actions{display:none}
-  .ssh-files-dialog,.ssh-commands-dialog,.ssh-editor-dialog{width:100vw;height:100vh;max-height:100vh;border-radius:0}
+  .ssh-files-dialog,.ssh-commands-dialog,.ssh-editor-dialog,.large-viewer-dialog{width:100vw;height:100vh;max-height:100vh;border-radius:0}
+  .large-viewer-tools input{flex:1;min-width:120px}
+  .large-viewer-hint{display:none}
   .ssh-filetablewrap{max-height:none;flex:1}
   .ssh-draghint{display:none}
   .ssh-pathrow{gap:6px}

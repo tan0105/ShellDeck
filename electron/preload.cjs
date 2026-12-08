@@ -54,6 +54,9 @@ contextBridge.exposeInMainWorld('shellDeck', {
     close: sessionId => invoke('sftp:close', sessionId),
     list: (sessionId, target) => invoke('sftp:list', sessionId, target),
     read: (sessionId, target) => invoke('sftp:read', sessionId, target),
+    readPreview: (sessionId, target) => invoke('sftp:readPreview', sessionId, target),
+    previewInfo: (sessionId, target) => invoke('sftp:previewInfo', sessionId, target),
+    readRange: (sessionId, target, options) => invoke('sftp:readRange', sessionId, target, options),
     createFile: (sessionId, target) => invoke('sftp:createFile', sessionId, target),
     write: (sessionId, target, content) => invoke('sftp:write', sessionId, target, content),
     copy: (sessionId, from, to, overwrite) => invoke('sftp:copy', sessionId, from, to, overwrite),
@@ -87,6 +90,7 @@ contextBridge.exposeInMainWorld('shellDeck', {
   clipboard: {
     write: text => invoke('clipboard:write', text),
     read: () => invoke('clipboard:read'),
+    readFilePaths: () => invoke('clipboard:readFilePaths'),
   },
   updater: {
     state: () => invoke('updater:state'),

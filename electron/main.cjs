@@ -1,5 +1,6 @@
 const path = require('node:path')
 const fs = require('node:fs')
+const { execFile } = require('node:child_process')
 const {
   app, BrowserWindow, Tray, Menu, ipcMain, dialog, shell, nativeImage, clipboard,
 } = require('electron')
@@ -39,6 +40,29 @@ function showWindow() {
 
 function toast(message, kind = 'info') {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('app:toast', { message, kind })
+}
+
+function clipboardFilePaths() {
+  if (process.platform !== 'win32') return Promise.resolve([])
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    'Add-Type -AssemblyName System.Windows.Forms',
+    '$paths=[System.Windows.Forms.Clipboard]::GetFileDropList()',
+    'foreach ($path in $paths) { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($path)) }',
+  ].join('; ')
+  return new Promise(resolve => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-Command', script], {
+      windowsHide: true,
+      timeout: 5000,
+      maxBuffer: 1024 * 1024,
+    }, (error, stdout) => {
+      if (error) { resolve([]); return }
+      const paths = String(stdout || '').split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+        .map(line => { try { return Buffer.from(line, 'base64').toString('utf8') } catch { return '' } })
+        .filter(Boolean)
+      resolve(paths)
+    })
+  })
 }
 
 function writeStartMarker() {
@@ -213,6 +237,9 @@ function registerIpc() {
   handle('sftp:close', (event, sessionId) => sftp.close(sessionId))
   handle('sftp:list', (event, sessionId, target) => sftp.list(sessionId, target))
   handle('sftp:read', (event, sessionId, target) => sftp.read(sessionId, target))
+  handle('sftp:readPreview', (event, sessionId, target) => sftp.readPreview(sessionId, target))
+  handle('sftp:previewInfo', (event, sessionId, target) => sftp.previewInfo(sessionId, target))
+  handle('sftp:readRange', (event, sessionId, target, options) => sftp.readRange(sessionId, target, options))
   handle('sftp:createFile', (event, sessionId, target) => sftp.createFile(sessionId, target))
   handle('sftp:write', (event, sessionId, target, content) => sftp.write(sessionId, target, content))
   handle('sftp:copy', (event, sessionId, from, to, overwrite) => sftp.copy(sessionId, from, to, overwrite))
@@ -321,6 +348,7 @@ function registerIpc() {
 
   handle('clipboard:write', (event, text) => { clipboard.writeText(String(text ?? '')); return true })
   handle('clipboard:read', () => clipboard.readText())
+  handle('clipboard:readFilePaths', () => clipboardFilePaths())
 
   handle('updater:state', () => updater.snapshot())
   handle('updater:check', async () => {

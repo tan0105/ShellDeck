@@ -73,10 +73,13 @@ function open(sender, { sessionId, server, cols = 80, rows = 24 }) {
 
   client.on('close', () => {
     if (session.closing) return
-    session.closing = true
-    if (session.stream) send(session, 'terminal:closed', { sessionId: id })
-    else fail('连接已关闭')
-    sessions.delete(id)
+    if (session.stream) {
+      session.closing = true
+      send(session, 'terminal:closed', { sessionId: id })
+      sessions.delete(id)
+    } else {
+      fail('连接已关闭，请检查账号、密码或服务器设置')
+    }
   })
 
   const host = String(server.host || '')

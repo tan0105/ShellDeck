@@ -1209,6 +1209,15 @@ html.theme-dark .ssh-editor-tools button { background: #3c3f41; border-color: #5
 html.theme-dark .ssh-editor-tools button:hover { border-color: #4a88c7; color: #7fb2ff; }
 html.theme-dark .ssh-permpresets .pv-pick { background: #4c5052; border-color: #606366; color: #bbbbbb; }
 html.theme-dark .ssh-permpresets .pv-pick.active { background: #214283; border-color: #4a88c7; color: #d6e4ff; }
+html.theme-dark .large-viewer,
+html.theme-dark .large-viewer-loading { background: #2b2b2b; border-color: #555; color: #a9b7c6; }
+html.theme-dark .large-viewer-no { background: #303234; border-color: #444; color: #8a949e; }
+html.theme-dark .large-viewer-line.match { background: #3a4a20; }
+html.theme-dark .large-viewer-tools { color: #a9b7c6; }
+html.theme-dark .large-viewer-tools input,
+html.theme-dark .large-viewer-tools button { background: #3c3f41; border-color: #555; color: #bbbbbb; }
+html.theme-dark .large-viewer-tools button:hover { border-color: #4a88c7; color: #7fb2ff; }
+html.theme-dark .large-viewer-hint { color: #8a949e; }
 
 html.theme-dark .context-menu,
 html.theme-dark .server-menu { background: #3c3f41; border-color: #555; box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55); }

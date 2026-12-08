@@ -2,6 +2,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const { execFileSync } = require('node:child_process')
 const { Server, utils } = require('ssh2')
 const { OPEN_MODE, Stats, STATUS_CODE } = require('ssh2/lib/protocol/SFTP.js')
 const { _electron: electron } = require('playwright-core')
@@ -29,6 +30,15 @@ const files = {
 for (const [name, content] of Object.entries(files)) fs.writeFileSync(path.join(remoteRoot, name), content, 'utf8')
 fs.mkdirSync(path.join(remoteRoot, 'nested'), { recursive: true })
 fs.writeFileSync(path.join(remoteRoot, 'nested', 'inner.conf'), 'nested reconnect fixture\nsecond line\n', 'utf8')
+fs.mkdirSync(path.join(remoteRoot, 'paste-target'), { recursive: true })
+const largeLogLines = Array.from({ length: 180000 }, (_, index) => `2026-01-01 12:00:00 [INFO] large log line ${index + 1} ${'x'.repeat(24)}`)
+fs.writeFileSync(path.join(remoteRoot, 'large.log'), largeLogLines.join('\n'), 'utf8')
+const hugeLogLines = Array.from({ length: 360000 }, (_, index) => `2026-01-01 12:00:00 [INFO] huge log line ${index + 1} ${'y'.repeat(24)}`)
+fs.writeFileSync(path.join(remoteRoot, 'huge.log'), hugeLogLines.join('\n'), 'utf8')
+const localPasteDir = path.join(tempDir, 'local-folder')
+fs.mkdirSync(path.join(localPasteDir, 'sub'), { recursive: true })
+fs.writeFileSync(path.join(localPasteDir, 'root.txt'), 'local root\n', 'utf8')
+fs.writeFileSync(path.join(localPasteDir, 'sub', 'nested.txt'), 'local nested\n', 'utf8')
 
 function log(step, value = '') {
   console.log(`[editor] ${step}${value ? ': ' + value : ''}`)
@@ -122,6 +132,12 @@ function attachSftp(sftp) {
     try {
       const normalized = path.posix.normalize(String(remotePath || '/'))
       sftp.name(id, [{ filename: normalized, attrs: attrsFor(localPath(normalized)) }])
+    } catch (error) { failRequest(sftp, id, error) }
+  })
+  sftp.on('MKDIR', (id, remotePath, attrs) => {
+    try {
+      fs.mkdirSync(localPath(remotePath), { mode: attrs?.mode ? attrs.mode & 0o777 : 0o755 })
+      sftp.status(id, STATUS_CODE.OK)
     } catch (error) { failRequest(sftp, id, error) }
   })
   sftp.on('OPENDIR', (id, remotePath) => {
@@ -336,6 +352,47 @@ async function main() {
     await page.waitForSelector('.filetile')
     await page.waitForFunction(() => document.querySelector('.filetile .ssh-filetable')?.textContent.includes('large.conf'), null, { timeout: 20000 })
 
+    await page.locator('.filetile tbody tr', { hasText: 'large.log' }).locator('.ssh-fileactions .ssh-link', { hasText: '查看' }).click()
+    await page.waitForSelector('.large-viewer-dialog', { timeout: 20000 })
+    await page.waitForFunction(() => document.querySelector('.large-viewer-head')?.textContent.includes('180000 行'), null, { timeout: 20000 })
+    const renderedLines = await page.locator('.large-viewer-line').count()
+    assert(renderedLines > 0 && renderedLines < 300, `large viewer rendered too many lines: ${renderedLines}`)
+    const lastRendered = await page.locator('.large-viewer-line').last().textContent()
+    assert(lastRendered.includes('large log line 180000'), 'large log viewer did not open at the tail')
+    await page.locator('.large-viewer-tools input').fill('large log line 12345')
+    await page.locator('.large-viewer-tools button', { hasText: '查找' }).click()
+    await page.waitForFunction(() => document.querySelector('.large-viewer-line.match')?.textContent.includes('large log line 12345'), null, { timeout: 10000 })
+    await page.screenshot({ path: path.join(screenshotDir, 'large-viewer-light.png') })
+    await page.locator('.large-viewer-dialog .um-close').click()
+    await page.waitForSelector('.large-viewer-dialog', { state: 'detached' })
+    await page.locator('.ssh-topactions .theme-toggle').click()
+    await page.waitForFunction(() => document.documentElement.classList.contains('theme-dark'))
+    await page.locator('.filetile tbody tr', { hasText: 'large.log' }).locator('.ssh-fileactions .ssh-link', { hasText: '查看' }).click()
+    await page.waitForSelector('.large-viewer-dialog', { timeout: 20000 })
+    await page.waitForSelector('.large-viewer', { timeout: 20000 })
+    const darkViewerColor = await page.evaluate(() => getComputedStyle(document.querySelector('.large-viewer')).backgroundColor)
+    assert.equal(darkViewerColor, 'rgb(43, 43, 43)', 'dark large viewer background mismatch: ' + darkViewerColor)
+    await page.screenshot({ path: path.join(screenshotDir, 'large-viewer-dark.png') })
+    await page.locator('.large-viewer-dialog .um-close').click()
+    await page.locator('.ssh-topactions .theme-toggle').click()
+    await page.waitForFunction(() => !document.documentElement.classList.contains('theme-dark'))
+    log('10.3 MB log opened in virtual read-only viewer')
+
+    await page.locator('.filetile tbody tr', { hasText: 'huge.log' }).locator('.ssh-fileactions .ssh-link', { hasText: '查看' }).click()
+    await page.waitForSelector('.large-viewer-dialog', { timeout: 20000 })
+    await page.waitForSelector('.large-viewer', { timeout: 20000 })
+    const readLoadedLineCount = () => page.evaluate(() => Number((document.querySelector('.large-viewer-head')?.textContent || '').match(/(\d+) 行/)?.[1] || 0))
+    const linesBeforeEarlier = await readLoadedLineCount()
+    assert(linesBeforeEarlier > 0 && linesBeforeEarlier < 100000, `huge log initial chunk line count unexpected: ${linesBeforeEarlier}`)
+    await page.locator('.large-viewer-tools button', { hasText: '加载更早' }).click()
+    await page.waitForFunction(count => {
+      const current = Number((document.querySelector('.large-viewer-head')?.textContent || '').match(/(\d+) 行/)?.[1] || 0)
+      return current > count
+    }, linesBeforeEarlier, { timeout: 20000 })
+    log('huge log tail-first chunk loading ok')
+    await page.locator('.large-viewer-dialog .um-close').click()
+    await page.waitForSelector('.large-viewer-dialog', { state: 'detached' })
+
     const cases = [
       { theme: 'light', width: 1440, height: 900, file: 'nginx.conf' },
       { theme: 'dark', width: 1880, height: 1000, file: 'nginx.conf' },
@@ -455,6 +512,31 @@ async function main() {
     await page.waitForFunction(() => document.querySelector('.filetile .ssh-filetable')?.textContent.includes('reconnected.txt'))
     assert.equal((await page.locator('.filetile .ssh-crumb').last().textContent()).trim(), 'nested', 'create lost the current directory')
     log('disconnect -> create file auto reconnect ok')
+
+    await page.locator('.filetile .ssh-crumb', { hasText: '根目录' }).click()
+    await page.waitForFunction(() => document.querySelector('.filetile .ssh-filetable')?.textContent.includes('paste-target'))
+    await page.locator('.filetile .ssh-filebtn', { hasText: 'paste-target' }).click()
+    await page.waitForFunction(() => document.querySelector('.filetile .ssh-filetable')?.textContent.includes('目录为空'))
+    const previousFiles = await page.evaluate(() => window.shellDeck.clipboard.readFilePaths())
+    if (!previousFiles.length) {
+      const previousText = await page.evaluate(() => window.shellDeck.clipboard.read())
+      const encoded = Buffer.from(localPasteDir, 'utf8').toString('base64')
+      execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-Command', `$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded}')); Set-Clipboard -LiteralPath $p`], { windowsHide: true, timeout: 10000 })
+      try {
+        const nativePaths = await page.evaluate(() => window.shellDeck.clipboard.readFilePaths())
+        assert.deepEqual(nativePaths, [localPasteDir], 'native clipboard folder path was not readable')
+        await page.locator('.filetile .ssh-filetablewrap').click({ position: { x: 200, y: 20 } })
+        await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.paste())
+        await page.waitForFunction(() => document.querySelector('.filetile .ssh-filetable')?.textContent.includes('local-folder'), null, { timeout: 30000 })
+        assert(fs.existsSync(path.join(remoteRoot, 'paste-target', 'local-folder', 'root.txt')), 'local folder root file missing')
+        assert(fs.existsSync(path.join(remoteRoot, 'paste-target', 'local-folder', 'sub', 'nested.txt')), 'local nested file missing')
+        log('local folder paste uploaded recursively ok')
+      } finally {
+        await page.evaluate(text => window.shellDeck.clipboard.write(text), previousText)
+      }
+    } else {
+      log('local folder paste skipped because clipboard already contains files')
+    }
 
     sftpServer.disconnectAll()
     await waitDisconnected(page)

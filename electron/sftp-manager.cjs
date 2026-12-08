@@ -339,15 +339,110 @@ async function read(sessionId, target) {
   if (session.sudo) {
     const statOut = await runSudo(session, `sudo -n stat -c '%s' -- ${base64Path(remotePath)}`)
     const size = Number(statOut.toString('utf8').trim()) || 0
-    if (size > MAX) throw new Error('文件超过 2 MB，不能在线编辑，请下载后处理')
+    if (size > MAX) throw new Error('文件超过 2 MB，不能在线编辑，请下载后查看')
     buffer = await runSudo(session, `sudo -n cat -- ${base64Path(remotePath)}`)
   } else {
     const stat = await pcall(session.sftp, 'stat', remotePath)
-    if (Number(stat.size) > MAX) throw new Error('文件超过 2 MB，不能在线编辑，请下载后处理')
+    if (Number(stat.size) > MAX) throw new Error('文件超过 2 MB，不能在线编辑，请下载后查看')
     buffer = await pcall(session.sftp, 'readFile', remotePath)
   }
+  if (buffer.length > MAX) throw new Error('文件超过 2 MB，不能在线编辑，请下载后查看')
   if (buffer.includes(0)) throw new Error('检测到二进制内容，不能在线编辑，请下载后处理')
   return buffer.toString('utf8')
+}
+
+async function readPreview(sessionId, target) {
+  const session = getSession(sessionId)
+  const remotePath = normalizeRemote(target)
+  const MAX = 20 * 1024 * 1024
+  let buffer
+  if (session.sudo) {
+    const statOut = await runSudo(session, `sudo -n stat -c '%s' -- ${base64Path(remotePath)}`)
+    const size = Number(statOut.toString('utf8').trim()) || 0
+    if (size > MAX) throw new Error('文件超过 20 MB，无法在线预览，请下载后查看')
+    buffer = await runSudo(session, `sudo -n cat -- ${base64Path(remotePath)}`)
+  } else {
+    const stat = await pcall(session.sftp, 'stat', remotePath)
+    if (Number(stat.size) > MAX) throw new Error('文件超过 20 MB，无法在线预览，请下载后查看')
+    buffer = await pcall(session.sftp, 'readFile', remotePath)
+  }
+  if (buffer.length > MAX) throw new Error('文件超过 20 MB，无法在线预览，请下载后查看')
+  if (buffer.includes(0)) throw new Error('检测到二进制内容，不能在线预览，请下载后处理')
+  return { content: buffer.toString('utf8'), size: buffer.length }
+}
+
+async function previewInfo(sessionId, target) {
+  const session = getSession(sessionId)
+  const remotePath = normalizeRemote(target)
+  if (session.sudo) {
+    const out = await runSudo(session, `sudo -n stat -c '%s' -- ${base64Path(remotePath)}`)
+    return { size: Number(out.toString('utf8').trim()) || 0 }
+  }
+  const stat = await pcall(session.sftp, 'stat', remotePath)
+  return { size: Number(stat.size) || 0, directory: stat.isDirectory() }
+}
+
+function readSftpRange(sftp, remotePath, offset, length) {
+  return new Promise((resolve, reject) => {
+    sftp.open(remotePath, 'r', (openError, handle) => {
+      if (openError) { reject(new Error(humanFsError(openError))); return }
+      const chunks = []
+      let position = Number(offset) || 0
+      let remaining = Number(length) || 0
+      const finish = error => {
+        sftp.close(handle, () => {})
+        if (error) reject(error)
+        else resolve(Buffer.concat(chunks))
+      }
+      const next = () => {
+        if (remaining <= 0) { finish(); return }
+        const size = Math.min(65536, remaining)
+        const buffer = Buffer.alloc(size)
+        sftp.read(handle, buffer, 0, size, position, (readError, bytesRead) => {
+          if (readError) { finish(new Error(humanFsError(readError))); return }
+          if (!bytesRead) { finish(); return }
+          chunks.push(buffer.subarray(0, bytesRead))
+          position += bytesRead
+          remaining -= bytesRead
+          next()
+        })
+      }
+      next()
+    })
+  })
+}
+
+async function readRange(sessionId, target, options = {}) {
+  const session = getSession(sessionId)
+  const remotePath = normalizeRemote(target)
+  const alignStart = options.alignStart !== false
+  const length = Math.max(1, Math.min(8 * 1024 * 1024, Number(options.length) || 2 * 1024 * 1024))
+  let size = 0
+  if (session.sudo) {
+    const out = await runSudo(session, `sudo -n stat -c '%s' -- ${base64Path(remotePath)}`)
+    size = Number(out.toString('utf8').trim()) || 0
+  } else {
+    const stat = await pcall(session.sftp, 'stat', remotePath)
+    size = Number(stat.size) || 0
+  }
+  let start = Math.max(0, Math.min(size, Number(options.offset) || 0))
+  const end = Math.min(size, start + length)
+  if (end <= start) return { content: '', start, end, size }
+  let buffer
+  if (session.sudo) {
+    buffer = await runSudo(session, `sudo -n dd if=${base64Path(remotePath)} bs=1M iflag=skip_bytes,count_bytes skip=${start} count=${end - start} 2>/dev/null`)
+  } else {
+    buffer = await readSftpRange(session.sftp, remotePath, start, end - start)
+  }
+  if (start > 0 && alignStart) {
+    const newline = buffer.indexOf(10)
+    if (newline >= 0) {
+      start += newline + 1
+      buffer = buffer.subarray(newline + 1)
+    }
+  }
+  if (buffer.includes(0)) throw new Error('检测到二进制内容，不能在线预览，请下载后处理')
+  return { content: buffer.toString('utf8'), start, end, size }
 }
 
 async function createFile(sessionId, target) {
@@ -873,6 +968,9 @@ module.exports = {
   close,
   list,
   read,
+  readPreview,
+  previewInfo,
+  readRange,
   createFile,
   write,
   copy,
