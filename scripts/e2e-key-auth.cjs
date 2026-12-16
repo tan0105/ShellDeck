@@ -171,6 +171,28 @@ async function main() {
     if (connectionCount <= connectionsBeforeDrop) throw new Error('terminal input did not reconnect')
     log('terminal input auto reconnect ok')
 
+    await page.locator('.ssh-topactions button', { hasText: '常用指令' }).click()
+    await page.waitForSelector('.cd-dialog')
+    await page.locator('.cd-editor input').first().fill('重连命令')
+    await page.locator('.cd-editor textarea').fill('echo CMD_RECONNECT')
+    await page.locator('.cd-editor .um-primary').click()
+    await page.waitForFunction(() => document.querySelector('.cd-items')?.textContent.includes('重连命令'))
+    await page.locator('.cd-dialog .um-close').click()
+
+    for (const connection of clients) {
+      try { connection._sock.destroy() } catch { connection.end() }
+    }
+    await page.waitForFunction(() => document.querySelector('.termtile .pv-terminal-mask')?.textContent.includes('输入任意内容将自动重连'), null, { timeout: 10000 })
+    const cmdInput = page.locator('.termtile .ssh-cmdsearch').first()
+    await cmdInput.focus()
+    await cmdInput.fill('重连命令')
+    await page.locator('.ssh-cmdpop .ssh-cmdoption', { hasText: '重连命令' }).first().click()
+    const cmdRunButton = page.locator('.termtile .ssh-cmdrun').first()
+    if (!(await cmdRunButton.isEnabled())) throw new Error('quick command run button is disabled after disconnect')
+    await cmdRunButton.click()
+    await waitText(page, '.termtile .xterm-rows', 'CMD_RECONNECT')
+    log('quick command auto reconnect ok')
+
     await page.locator('button.ssh-newserver').click()
     await page.waitForSelector('.sd-dialog')
     const knownTag = page.locator('.sd-tag', { hasText: '密钥测试' }).first()

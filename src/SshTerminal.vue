@@ -618,7 +618,7 @@ function confirmParameters() {
             @keydown.tab="closeCmdCombo"
           />
         </div>
-        <button type="button" class="ssh-cmdrun" :disabled="!selected || state !== 'ready'" @click="runCommand">执行</button>
+        <button type="button" class="ssh-cmdrun" :disabled="!selected || state === 'connecting' || state === 'error'" @click="runCommand">执行</button>
         <button v-if="canManageCommands" type="button" class="ssh-cmdmanage" @click="emit('manage-commands')">管理指令</button>
         <Teleport to="body">
           <div v-if="cmdOpen" class="ssh-cmdpop" :style="{ left: cmdBox.left + 'px', top: cmdBox.top + 'px', width: cmdBox.width + 'px', maxHeight: cmdBox.maxHeight + 'px' }" role="listbox" aria-label="常用指令搜索结果">
