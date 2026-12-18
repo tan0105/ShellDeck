@@ -289,7 +289,7 @@ function requestReconnect(data = '') {
 function handleTerminalInput(data) {
   if (!data) return
   if (state.value === 'ready') {
-    window.shellDeck.terminal.input(props.sessionId, data).catch(() => {})
+    sendReadyInput(data)
     return
   }
   if (state.value === 'disconnected' || state.value === 'closed') {
@@ -297,6 +297,21 @@ function handleTerminalInput(data) {
     return
   }
   if (state.value === 'connecting' && reconnecting) pendingInput += String(data)
+}
+function sendReadyInput(data) {
+  if (!data) return
+  window.shellDeck.terminal.input(props.sessionId, data)
+    .then(ok => {
+      if (ok === false && !disposed) {
+        state.value = 'disconnected'
+        requestReconnect(data)
+      }
+    })
+    .catch(() => {
+      if (disposed) return
+      state.value = 'disconnected'
+      requestReconnect(data)
+    })
 }
 
 function subscribe() {
@@ -418,6 +433,10 @@ function menuClear() {
   closeTerminalMenu()
   sendKey('\u000c')
 }
+function menuReconnect() {
+  closeTerminalMenu()
+  reconnect()
+}
 
 function reconnect() {
   if (disposed) return
@@ -460,7 +479,7 @@ function sendResize(cols, rows) {
   if (state.value === 'ready') window.shellDeck.terminal.resize(props.sessionId, cols, rows).catch(() => {})
 }
 function sendKey(data) {
-  if (state.value === 'ready') window.shellDeck.terminal.input(props.sessionId, data).catch(() => {})
+  if (state.value === 'ready') sendReadyInput(data)
   else if (state.value === 'disconnected' || state.value === 'closed') requestReconnect(data)
   else if (state.value === 'connecting' && reconnecting) pendingInput += String(data)
   else emit('notice', '终端尚未连接')
@@ -588,6 +607,7 @@ function confirmParameters() {
         <button type="button" title="发送 Esc" @click="sendKey('\u001b')">Esc</button>
         <button type="button" title="上一条历史命令" @click="sendKey('\u001b[A')">↑</button>
         <button type="button" title="下一条历史命令" @click="sendKey('\u001b[B')">↓</button>
+        <button type="button" class="ssh-reconnect" :class="{ warning: state === 'disconnected' || state === 'closed' || state === 'error' }" :disabled="state === 'connecting'" title="重新建立 SSH 连接" @click="reconnect">重连</button>
         <button
           type="button"
           class="ssh-sudobtn"
@@ -655,6 +675,7 @@ function confirmParameters() {
         <button type="button" :disabled="state !== 'ready'" @click="menuPaste">粘贴</button>
         <button type="button" @click="menuSelectAll">全选</button>
         <button type="button" :disabled="state !== 'ready'" @click="menuClear">清屏</button>
+        <button type="button" :disabled="state === 'connecting'" @click="menuReconnect">重新连接</button>
       </div>
       <div v-if="paramOpen" class="um-overlay ssh-param-overlay">
         <section class="um-dialog ssh-param-dialog" role="dialog" aria-modal="true">

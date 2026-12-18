@@ -238,6 +238,8 @@
 .ssh-termbar button.ssh-sudobtn{border-color:#f0d3ad;background:#fffaf0;color:#a16207}
 .ssh-termbar button.ssh-sudobtn:hover{border-color:#d9a441;background:#fff4dd;color:#8a5200}
 .ssh-termbar button.ssh-sudobtn.active{border-color:#d9a441;background:#fdecc8;color:#8a5200}
+.ssh-termbar button.ssh-reconnect{border-color:#c9d6fa;background:#f7f9ff;color:#315ee9}
+.ssh-termbar button.ssh-reconnect.warning{border-color:#f0c4c8;background:#fff5f5;color:#c34f5c}
 .ssh-termbar button:disabled{opacity:.55;cursor:default}
 .ssh-termhint{margin-left:auto;font-size:11px;color:#9aa5b4}
 .ssh-route{display:inline-flex;align-items:center;border:1px solid #e4e8ef;border-radius:7px;overflow:hidden;background:#fff;flex:none}

@@ -157,12 +157,18 @@ async function main() {
     }
     await waitText(page, '.termtile .xterm-rows', 'key-shell ready')
     log('ssh key authentication ok')
+    if (!(await page.locator('.termtile .ssh-reconnect').isVisible())) throw new Error('terminal toolbar reconnect entry missing')
+    await page.locator('.termtile .pv-terminal').click({ button: 'right' })
+    await page.waitForSelector('.context-menu')
+    if (!(await page.locator('.context-menu').textContent()).includes('重新连接')) throw new Error('terminal context reconnect entry missing')
+    await page.keyboard.press('Escape')
 
     const connectionsBeforeDrop = connectionCount
     for (const connection of clients) {
       try { connection._sock.destroy() } catch { connection.end() }
     }
     await page.waitForFunction(() => document.querySelector('.termtile .pv-terminal-mask')?.textContent.includes('输入任意内容将自动重连'), null, { timeout: 10000 })
+    if (!(await page.locator('.termtile .ssh-reconnect').evaluate(button => button.classList.contains('warning')))) throw new Error('toolbar reconnect entry is not highlighted after disconnect')
     await page.screenshot({ path: path.join(root, 'screenshots', 'terminal-disconnected.png') })
     await page.locator('.termtile .xterm-helper-textarea').focus()
     await page.keyboard.type('echo TERM_RECONNECT')

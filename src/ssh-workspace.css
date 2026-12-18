@@ -139,6 +139,8 @@
 .ssh-terminal-embedded .ssh-termbar button{height:21px;padding:0 5px;font-size:8.5px;background:#17202d;border-color:#2a3748;color:#aab8cb}
 .ssh-terminal-embedded .ssh-termbar button:hover{background:#1d2a3b;color:#dbe7f7}
 .ssh-terminal-embedded .ssh-termbar button.ssh-sudobtn{background:#2a2113;border-color:#4a3a1d;color:#e7c27a}
+.ssh-terminal-embedded .ssh-termbar button.ssh-reconnect{background:#172338;border-color:#2f4a75;color:#8fb5ff}
+.ssh-terminal-embedded .ssh-termbar button.ssh-reconnect.warning{background:#3a2326;border-color:#7a3d3d;color:#ffb4b4}
 .ssh-terminal-embedded .ssh-termhint{display:none}
 .ssh-terminal-embedded .ssh-cmdbar{flex:none;margin:0;padding:5px 7px;gap:4px;border-bottom:1px solid #1d2531;flex-wrap:nowrap;overflow:auto}
 .ssh-terminal-embedded .ssh-cmdselect{height:22px;font-size:8.5px;background:#17202d;color:#c6d0de;border-color:#2a3748}
