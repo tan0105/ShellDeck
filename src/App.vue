@@ -407,8 +407,25 @@ async function cancelUpdate() {
     updateError.value = error.message || '取消失败'
   }
 }
+async function testUpdateMirrors() {
+  updateError.value = ''
+  try {
+    updateState.value = await window.shellDeck.updater.testMirrors()
+  } catch (error) {
+    updateError.value = error.message || '测速失败'
+  }
+}
+async function selectUpdateMirror(id) {
+  updateError.value = ''
+  try {
+    updateState.value = await window.shellDeck.updater.selectMirror(id)
+    acceleratorMode.value = id
+  } catch (error) {
+    updateError.value = error.message || '切换线路失败'
+  }
+}
 function closeUpdateDialog() {
-  if (['checking', 'testing', 'downloading', 'installing'].includes(updateState.value.status)) cancelUpdate()
+  if (updateState.value.mirrorTesting || ['checking', 'testing', 'downloading', 'installing'].includes(updateState.value.status)) cancelUpdate()
   updateOpen.value = false
   updateConfirmOpen.value = false
 }
@@ -514,6 +531,8 @@ async function restoreDatabase() {
       @update-now="updateNow"
       @cancel-update="cancelUpdate"
       @recheck="checkUpdate"
+      @test-mirrors="testUpdateMirrors"
+      @select-mirror="selectUpdateMirror"
       @confirm-close="updateConfirmOpen = false"
       @confirm-install="installUpdate"
     />

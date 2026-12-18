@@ -655,21 +655,22 @@ async function resolveConflict(mode) {
 
 async function startUpload(plan, strategy) {
   const transferId = newId()
+  const payload = {
+    sessionId: props.sessionId,
+    transferId,
+    targetDir: filePath.value,
+    files: plan.files.map(item => ({ ...item })),
+    dirs: [...plan.dirs],
+    strategy,
+    overwrite: strategy === 'overwrite',
+    prechecked: strategy !== 'resume',
+  }
   upsertTransfer({
     transferId, kind: 'upload', label: '准备上传…', percent: 0, bytesPerSecond: 0, eta: null,
     fileIndex: 0, fileCount: plan.files.length, transferred: 0, total: plan.totalBytes, done: false,
   })
   try {
-    await withSession(() => api.upload({
-      sessionId: props.sessionId,
-      transferId,
-      targetDir: filePath.value,
-      files: plan.files,
-      dirs: plan.dirs,
-      strategy,
-      overwrite: strategy === 'overwrite',
-      prechecked: strategy !== 'resume',
-    }))
+    await withSession(() => api.upload(payload))
     const summary = []
     if (plan.files.length) summary.push(`已上传 ${plan.files.length} 个文件`)
     if (plan.dirs.length) summary.push(`目录 ${plan.dirs.length} 个`)

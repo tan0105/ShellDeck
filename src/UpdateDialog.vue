@@ -10,9 +10,9 @@ const props = defineProps({
   packaged: Boolean,
   confirmOpen: Boolean,
 })
-const emit = defineEmits(['close', 'minimize', 'update-now', 'cancel-update', 'recheck', 'confirm-close', 'confirm-install'])
+const emit = defineEmits(['close', 'minimize', 'update-now', 'cancel-update', 'recheck', 'test-mirrors', 'select-mirror', 'confirm-close', 'confirm-install'])
 
-const statusText = computed(() => ({
+const statusText = computed(() => props.state.mirrorTesting ? '正在测速更新线路…' : ({
   idle: '点击检查更新',
   checking: '正在检查更新…',
   available: '发现新版本',
@@ -47,6 +47,7 @@ const downloading = computed(() => props.state.status === 'downloading')
 const ready = computed(() => props.state.status === 'ready')
 const installing = computed(() => props.state.status === 'installing')
 const actionLabel = computed(() => {
+  if (props.state.mirrorTesting) return '测速中…'
   if (checking.value) return '正在检查…'
   if (testing.value) return '正在测速…'
   if (downloading.value) return `下载中 ${props.state.progress || 0}%`
@@ -56,9 +57,13 @@ const actionLabel = computed(() => {
   if (ready.value) return '重启安装'
   return '立即更新'
 })
-const actionDisabled = computed(() => checking.value || testing.value || downloading.value || installing.value || (ready.value && (format.value === 'full' || !props.packaged)))
-const canCancel = computed(() => ['checking', 'testing', 'downloading', 'installing'].includes(props.state.status))
-const canRecheck = computed(() => ['idle', 'up-to-date', 'error', 'available'].includes(props.state.status))
+const actionDisabled = computed(() => props.state.mirrorTesting || checking.value || testing.value || downloading.value || installing.value || (ready.value && (format.value === 'full' || !props.packaged)))
+const canCancel = computed(() => props.state.mirrorTesting || ['checking', 'testing', 'downloading', 'installing'].includes(props.state.status))
+const canRecheck = computed(() => !props.state.mirrorTesting && ['idle', 'up-to-date', 'error', 'available'].includes(props.state.status))
+const leftLabel = computed(() => props.state.mirrorTesting ? '取消测速' : canCancel.value ? '取消更新' : '下次再说')
+const mirrors = computed(() => Array.isArray(props.state.mirrors) ? props.state.mirrors : [])
+const mirrorTesting = computed(() => Boolean(props.state.mirrorTesting))
+const mirrorDisabled = computed(() => mirrorTesting.value || ['testing', 'downloading', 'installing'].includes(props.state.status))
 
 function formatTime(value) {
   if (!value) return ''
@@ -69,6 +74,11 @@ function formatSize(value) {
   const size = Number(value) || 0
   if (size < 1024 * 1024) return (size / 1024).toFixed(0) + ' KB'
   return (size / 1024 / 1024).toFixed(1) + ' MB'
+}
+function formatSpeed(value) {
+  const bps = Number(value) || 0
+  if (!bps) return ''
+  return bps >= 1024 * 1024 ? (bps / 1024 / 1024).toFixed(1) + ' MB/s' : Math.max(1, Math.round(bps / 1024)) + ' KB/s'
 }
 function updateNow() {
   if (!actionDisabled.value) emit('update-now')
@@ -94,6 +104,23 @@ function leftAction() {
           <span v-if="speedText" class="settings-muted">· {{ speedText }}</span>
           <span v-if="state.checkedAt" class="settings-muted">上次检查 {{ formatTime(state.checkedAt) }}</span>
           <button v-if="canRecheck" type="button" class="update-recheck" :disabled="busy" @click="emit('recheck')">重新检查</button>
+        </div>
+
+        <div v-if="state.asset && mirrors.length" class="update-mirrors">
+          <div class="update-mirrors-head">
+            <b>更新线路</b>
+            <button type="button" class="update-recheck" :disabled="mirrorDisabled || busy" @click="emit('test-mirrors')">{{ mirrorTesting ? '测速中…' : '测速排序' }}</button>
+          </div>
+          <div class="update-mirror-list">
+            <label v-for="item in mirrors" :key="item.id" class="update-mirror" :class="{ selected: item.selected, failed: item.ok === false }">
+              <input type="radio" name="update-mirror" :value="item.id" :checked="item.selected" :disabled="mirrorDisabled || busy" @change="emit('select-mirror', item.id)" />
+              <span class="update-mirror-name">{{ item.name }}</span>
+              <span v-if="item.ok === false" class="update-mirror-status failed" :title="item.error">失败</span>
+              <span v-else-if="item.ok === true" class="update-mirror-status">{{ formatSpeed(item.bps) }}</span>
+              <span v-else class="update-mirror-status">未测速</span>
+            </label>
+          </div>
+          <p class="update-mirror-hint">选择会保存为默认线路；“自动”会使用测速最快的可用线路。</p>
         </div>
 
         <div v-if="showUpdate" class="update-box">
@@ -122,7 +149,7 @@ function leftAction() {
         </div>
 
         <div class="um-dialog-actions">
-          <button type="button" @click="leftAction">{{ canCancel ? '取消更新' : '下次再说' }}</button>
+          <button type="button" @click="leftAction">{{ leftLabel }}</button>
           <button v-if="state.status !== 'up-to-date'" type="button" class="um-primary" :disabled="busy || actionDisabled" @click="updateNow">{{ actionLabel }}</button>
         </div>
       </section>

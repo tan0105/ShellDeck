@@ -1545,6 +1545,20 @@ html.theme-dark .update-recheck:hover { border-color: #4a88c7; color: #7fb2ff; b
 .update-progress { height: 6px; margin-top: 8px; border-radius: 3px; background: #e9edf4; overflow: hidden; }
 .update-progress i { display: block; height: 100%; background: #3863e8; transition: width 0.2s; }
 .update-progress-text { margin: 4px 0 0; font-size: 10.5px; color: #7d8baa; }
+.update-mirrors { margin-top: 10px; padding: 9px 10px; border: 1px solid #e8edf4; border-radius: 7px; background: #fafbfd; }
+.update-mirrors-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 7px; }
+.update-mirrors-head b { font-size: 11.5px; color: #56637a; }
+.update-mirror-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; max-height: 132px; overflow: auto; }
+.um-dialog .update-mirror { display: flex; align-items: center; gap: 6px; min-width: 0; margin: 0; padding: 6px 7px; border: 1px solid #e7ebf1; border-radius: 6px; background: #fff; color: #59677b; font-size: 11px; cursor: pointer; }
+.um-dialog .update-mirror-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.update-mirror input { width: 14px; height: 14px; margin: 0; accent-color: #3863e8; flex: none; }
+.um-dialog .update-mirror input[type=radio] { display: inline-block; width: 14px; min-width: 14px; height: 14px; margin: 0; padding: 0; border: 0; background: none; box-shadow: none; flex: none; accent-color: #3863e8; }
+.update-mirror-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.update-mirror-status { margin-left: auto; flex: none; font-size: 10px; color: #9aa4b2; }
+.update-mirror-status.failed { color: #c34f5c; }
+.update-mirror.selected { border-color: #9eb2f5; background: #f2f6ff; color: #315ee9; }
+.update-mirror.failed { border-color: #f3dcde; }
+.update-mirror-hint { margin: 6px 0 0; font-size: 10px; color: #98a2b1; line-height: 1.5; }
  html.theme-dark .update-sub { color: #808080; }
 html.theme-dark .update-status { color: #a9b7c6; }
 html.theme-dark .update-status b { color: #dddddd; }
@@ -1557,6 +1571,14 @@ html.theme-dark .update-versionline b { color: #7fb2ff; }
 html.theme-dark .update-progress { background: #4a4a4a; }
 html.theme-dark .update-progress i { background: #4a88c7; }
 html.theme-dark .update-progress-text { color: #a9b7c6; }
+html.theme-dark .update-mirrors { background: #313335; border-color: #4a4a4a; }
+html.theme-dark .update-mirrors-head b { color: #c8d0da; }
+html.theme-dark .update-mirror { background: #3c3f41; border-color: #555; color: #bbbbbb; }
+html.theme-dark .update-mirror.selected { background: #214283; border-color: #4a88c7; color: #d6e4ff; }
+html.theme-dark .update-mirror.failed { border-color: #6b3b3b; }
+html.theme-dark .update-mirror-status { color: #8a949e; }
+html.theme-dark .update-mirror-status.failed { color: #e06c75; }
+html.theme-dark .update-mirror-hint { color: #8a949e; }
 html.theme-dark .update-notes { background: #2b2b2b; border-color: #4a4a4a; color: #a9b7c6; }
 
 /* Update accelerator controls */

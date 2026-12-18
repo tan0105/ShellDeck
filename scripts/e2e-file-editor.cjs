@@ -31,6 +31,7 @@ for (const [name, content] of Object.entries(files)) fs.writeFileSync(path.join(
 fs.mkdirSync(path.join(remoteRoot, 'nested'), { recursive: true })
 fs.writeFileSync(path.join(remoteRoot, 'nested', 'inner.conf'), 'nested reconnect fixture\nsecond line\n', 'utf8')
 fs.mkdirSync(path.join(remoteRoot, 'paste-target'), { recursive: true })
+fs.writeFileSync(path.join(remoteRoot, 'paste-target', 'overwrite-single.txt'), 'remote old single\n', 'utf8')
 const largeLogLines = Array.from({ length: 180000 }, (_, index) => `2026-01-01 12:00:00 [INFO] large log line ${index + 1} ${'x'.repeat(24)}`)
 fs.writeFileSync(path.join(remoteRoot, 'large.log'), largeLogLines.join('\n'), 'utf8')
 const hugeLogLines = Array.from({ length: 360000 }, (_, index) => `2026-01-01 12:00:00 [INFO] huge log line ${index + 1} ${'y'.repeat(24)}`)
@@ -39,9 +40,31 @@ const localPasteDir = path.join(tempDir, 'local-folder')
 fs.mkdirSync(path.join(localPasteDir, 'sub'), { recursive: true })
 fs.writeFileSync(path.join(localPasteDir, 'root.txt'), 'local root\n', 'utf8')
 fs.writeFileSync(path.join(localPasteDir, 'sub', 'nested.txt'), 'local nested\n', 'utf8')
+const localOverwriteSingle = path.join(tempDir, 'overwrite-single.txt')
+fs.writeFileSync(localOverwriteSingle, 'local new single\n', 'utf8')
 
 function log(step, value = '') {
   console.log(`[editor] ${step}${value ? ': ' + value : ''}`)
+}
+function setClipboardPaths(paths) {
+  const list = Array.isArray(paths) ? paths : [paths]
+  if (!list.length) return
+  const json = JSON.stringify(list)
+  const encoded = Buffer.from(json, 'utf8').toString('base64')
+  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-Command', `$json=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded}')); $paths=$json | ConvertFrom-Json; Set-Clipboard -LiteralPath $paths`], { windowsHide: true, timeout: 10000 })
+}
+function setClipboardPath(target) {
+  setClipboardPaths([target])
+}
+async function waitForFileContent(target, expected, timeout = 15000) {
+  const deadline = Date.now() + timeout
+  while (Date.now() < deadline) {
+    try {
+      if (fs.readFileSync(target, 'utf8') === expected) return
+    } catch { /* Keep waiting for the upload to finish. */ }
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
+  throw new Error(`file content did not update: ${target}`)
 }
 
 function localPath(remotePath) {
@@ -516,26 +539,40 @@ async function main() {
     await page.locator('.filetile .ssh-crumb', { hasText: '根目录' }).click()
     await page.waitForFunction(() => document.querySelector('.filetile .ssh-filetable')?.textContent.includes('paste-target'))
     await page.locator('.filetile .ssh-filebtn', { hasText: 'paste-target' }).click()
-    await page.waitForFunction(() => document.querySelector('.filetile .ssh-filetable')?.textContent.includes('目录为空'))
+    await page.waitForFunction(() => document.querySelector('.filetile .ssh-filetable')?.textContent.includes('overwrite-single.txt'))
     const previousFiles = await page.evaluate(() => window.shellDeck.clipboard.readFilePaths())
-    if (!previousFiles.length) {
-      const previousText = await page.evaluate(() => window.shellDeck.clipboard.read())
-      const encoded = Buffer.from(localPasteDir, 'utf8').toString('base64')
-      execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-Command', `$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded}')); Set-Clipboard -LiteralPath $p`], { windowsHide: true, timeout: 10000 })
-      try {
-        const nativePaths = await page.evaluate(() => window.shellDeck.clipboard.readFilePaths())
-        assert.deepEqual(nativePaths, [localPasteDir], 'native clipboard folder path was not readable')
-        await page.locator('.filetile .ssh-filetablewrap').click({ position: { x: 200, y: 20 } })
-        await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.paste())
-        await page.waitForFunction(() => document.querySelector('.filetile .ssh-filetable')?.textContent.includes('local-folder'), null, { timeout: 30000 })
-        assert(fs.existsSync(path.join(remoteRoot, 'paste-target', 'local-folder', 'root.txt')), 'local folder root file missing')
-        assert(fs.existsSync(path.join(remoteRoot, 'paste-target', 'local-folder', 'sub', 'nested.txt')), 'local nested file missing')
-        log('local folder paste uploaded recursively ok')
-      } finally {
-        await page.evaluate(text => window.shellDeck.clipboard.write(text), previousText)
-      }
-    } else {
-      log('local folder paste skipped because clipboard already contains files')
+    const previousText = await page.evaluate(() => window.shellDeck.clipboard.read())
+    try {
+      setClipboardPath(localPasteDir)
+      const nativePaths = await page.evaluate(() => window.shellDeck.clipboard.readFilePaths())
+      assert.deepEqual(nativePaths, [localPasteDir], 'native clipboard folder path was not readable')
+      await page.locator('.filetile .ssh-filetablewrap').click({ position: { x: 200, y: 20 } })
+      await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.paste())
+      await page.waitForFunction(() => document.querySelector('.filetile .ssh-filetable')?.textContent.includes('local-folder'), null, { timeout: 30000 })
+      await waitForFileContent(path.join(remoteRoot, 'paste-target', 'local-folder', 'root.txt'), 'local root\n')
+      assert(fs.existsSync(path.join(remoteRoot, 'paste-target', 'local-folder', 'sub', 'nested.txt')), 'local nested file missing')
+      log('local folder paste uploaded recursively ok')
+
+      fs.writeFileSync(path.join(localPasteDir, 'root.txt'), 'local root overwritten\n', 'utf8')
+      setClipboardPath(localPasteDir)
+      await page.locator('.filetile .ssh-filetablewrap').click({ position: { x: 200, y: 20 } })
+      await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.paste())
+      await page.waitForSelector('.ssh-file-conflict')
+      await page.locator('.ssh-file-conflict button', { hasText: '全部覆盖' }).click()
+      await waitForFileContent(path.join(remoteRoot, 'paste-target', 'local-folder', 'root.txt'), 'local root overwritten\n')
+      log('folder upload overwrite ok')
+
+      setClipboardPath(localOverwriteSingle)
+      await page.locator('.filetile .ssh-filetablewrap').click({ position: { x: 200, y: 20 } })
+      await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.paste())
+      await page.waitForSelector('.ssh-file-conflict')
+      await page.locator('.ssh-file-conflict button', { hasText: '全部覆盖' }).click()
+      await waitForFileContent(path.join(remoteRoot, 'paste-target', 'overwrite-single.txt'), 'local new single\n')
+      log('single file upload overwrite ok')
+      await page.waitForFunction(() => !document.querySelector('.ssh-transfers'), null, { timeout: 15000 })
+    } finally {
+      if (previousFiles.length) setClipboardPaths(previousFiles)
+      else await page.evaluate(text => window.shellDeck.clipboard.write(text), previousText)
     }
 
     sftpServer.disconnectAll()

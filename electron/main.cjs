@@ -361,6 +361,8 @@ function registerIpc() {
   handle('updater:download', () => updater.download())
   handle('updater:install', () => updater.install())
   handle('updater:cancel', () => updater.cancel())
+  handle('updater:testMirrors', () => updater.benchmarkMirrors())
+  handle('updater:selectMirror', (event, id) => updater.selectMirror(id))
   handle('updater:listSources', () => updater.listSources())
   handle('updater:addSource', (event, source) => updater.addSource(source))
   handle('updater:removeSource', (event, id) => updater.removeSource(id))

@@ -8,6 +8,7 @@ const root = path.join(__dirname, '..')
 const appDir = process.env.SHELLDECK_APP_DIR || path.join(root, 'release', 'ShellDeck', 'runtime')
 const appExeName = process.env.SHELLDECK_APP_EXE || 'ShellDeckRuntime.exe'
 const dataDir = process.env.SHELLDECK_DATA_DIR || path.join(os.tmpdir(), 'shelldeck-e2e-packaged-data')
+const userDataDir = path.join(os.tmpdir(), 'shelldeck-e2e-packaged-userdata')
 const shotDir = path.join(root, 'screenshots')
 const tmpDir = path.join(root, '.e2e-tmp')
 
@@ -18,6 +19,7 @@ function log(step, value = '') {
 async function main() {
   if (!fs.existsSync(path.join(appDir, appExeName))) throw new Error('packaged build missing, run npm run dist first')
   fs.rmSync(dataDir, { recursive: true, force: true })
+  fs.rmSync(userDataDir, { recursive: true, force: true })
   fs.mkdirSync(dataDir, { recursive: true })
   fs.mkdirSync(shotDir, { recursive: true })
   fs.mkdirSync(tmpDir, { recursive: true })
@@ -44,7 +46,7 @@ async function main() {
 
   const app = await electron.launch({
     executablePath: path.join(appDir, appExeName),
-    args: ['--no-sandbox'],
+    args: ['--no-sandbox', `--user-data-dir=${userDataDir}`],
     cwd: appDir,
     env: { ...process.env, SHELLDECK_DATA_DIR: dataDir, SHELLDECK_START_HIDDEN: '0' },
     timeout: 60000,
@@ -174,10 +176,17 @@ async function main() {
   }
 }
 
+function cleanup() {
+  if (!process.env.SHELLDECK_DATA_DIR) fs.rmSync(dataDir, { recursive: true, force: true })
+  fs.rmSync(userDataDir, { recursive: true, force: true })
+}
+
 main().then(() => {
   log('done')
+  cleanup()
   process.exit(0)
 }).catch(error => {
   console.error('[packaged] FAILED', error && error.stack ? error.stack : error)
+  cleanup()
   process.exit(1)
 })

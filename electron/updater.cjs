@@ -22,6 +22,8 @@ let state = {
   speed: 0,
   checkedAt: '',
   benchmark: [],
+  mirrors: [],
+  mirrorTesting: false,
   asset: null,
 }
 let running = false
@@ -64,11 +66,14 @@ function setState(patch) {
 
 function cancel() {
   const status = state.status
-  if (!['checking', 'testing', 'downloading', 'installing'].includes(status)) return snapshot()
+  if (!['checking', 'testing', 'downloading', 'installing'].includes(status) && !state.mirrorTesting) return snapshot()
   const abort = currentAbort
   jobSeq += 1
   currentAbort = null
   running = false
+  if (state.mirrorTesting) {
+    setState({ mirrorTesting: false })
+  }
   if (status === 'installing') {
     setState({ status: 'ready', progress: 100, error: '' })
   } else if (status === 'checking') {
@@ -257,6 +262,47 @@ function githubSources() {
   }))
 }
 
+function allGithubSources() {
+  const custom = normalizePrefix(db.getSetting('update.acceleratorCustom'))
+  const items = [
+    { id: 'github-direct', name: 'GitHub 直连', prefix: '' },
+    ...updateConfig.accelerators.map(item => ({ id: item.id, name: item.name, prefix: item.prefix })),
+  ]
+  if (custom) items.push({ id: 'github-custom', name: '自定义加速', prefix: custom })
+  const base = githubBaseUrl()
+  return items.map(item => ({
+    id: 'github:' + item.id,
+    name: item.name,
+    type: 'github',
+    baseUrl: item.prefix ? item.prefix + base : base,
+    proxyPrefix: item.prefix,
+    enabled: true,
+    priority: item.prefix ? 10 : -1,
+  }))
+}
+
+function mirrorId(sourceId) {
+  return String(sourceId || '').replace(/^github:/, '').replace(/^github-/, '')
+}
+function mirrorName(id) {
+  if (id === 'auto') return '自动（测速最快）'
+  if (id === 'direct') return 'GitHub 直连'
+  if (id === 'custom') return '自定义加速'
+  const item = updateConfig.accelerators.find(accelerator => accelerator.id === id)
+  return item ? item.name : id
+}
+function mirrorChoices() {
+  if (networkMode() === 'proxy') return []
+  const selected = String(db.getSetting('update.accelerator') || 'auto')
+  return [
+    { id: 'auto', name: '自动（测速最快）', selected: selected === 'auto', ok: null, bps: 0, error: '' },
+    ...allGithubSources().map(source => {
+      const id = mirrorId(source.id)
+      return { id, name: source.name, selected: selected === id, ok: null, bps: 0, error: '' }
+    }),
+  ]
+}
+
 function getSources() {
   if (networkMode() === 'proxy') {
     return [{ id: 'github:proxy', name: 'GitHub 代理', type: 'github', baseUrl: githubBaseUrl(), proxyPrefix: '', enabled: true, priority: 0 }]
@@ -323,9 +369,9 @@ async function probeDownloadSpeed(url, maxBytes = 256 * 1024, timeoutMs = 6000, 
   })
 }
 
-function buildCandidateList(rawUrl, sources) {
+function buildCandidateList(rawUrl, sources, ignoreBackoff = false) {
   return sources
-    .filter(source => !inBackoff(source))
+    .filter(source => ignoreBackoff || !inBackoff(source))
     .map(source => {
       if (source.type === 'local') return null
       let url = rawUrl
@@ -408,6 +454,100 @@ async function chooseFastestAsset(asset, token = 0) {
   return { url: chosen.url, name: chosen.name, id: chosen.id, type: chosen.type, speed: chosen.probe.bps || 0, benchmarks }
 }
 
+async function benchmarkMirrors() {
+  if (running) return snapshot()
+  if (!state.asset || !state.asset.rawUrl) throw new Error('请先检查更新')
+  const token = beginJob()
+  running = true
+  const selected = String(db.getSetting('update.accelerator') || 'auto')
+  setState({ mirrorTesting: true, error: '', speed: 0, mirrors: mirrorChoices() })
+  try {
+    const sources = allGithubSources()
+    const candidates = buildCandidateList(state.asset.rawUrl, sources, true)
+    const firstPass = []
+    for (const item of candidates) {
+      if (!isCurrent(token)) return snapshot()
+      firstPass.push({ ...item, probe: await probeDownloadSpeed(item.url, 128 * 1024, 3000, token) })
+    }
+    const sortProbe = (a, b) => (b.probe.bps - a.probe.bps) || (a.probe.ttfb - b.probe.ttfb) || (a.probe.ms - b.probe.ms)
+    const validFirst = firstPass.filter(item => item.probe.ok).sort(sortProbe)
+    const finalists = (validFirst.length ? validFirst : firstPass).slice(0, 2)
+    const secondPass = []
+    for (const item of finalists) {
+      if (!isCurrent(token)) return snapshot()
+      secondPass.push({ ...item, probe: await probeDownloadSpeed(item.url, 1024 * 1024, 6000, token) })
+    }
+    const secondById = new Map(secondPass.map(item => [item.id, item]))
+    const results = firstPass.map(item => {
+      const result = secondById.get(item.id) || item
+      const id = mirrorId(item.id)
+      return {
+        id,
+        name: item.name,
+        selected: selected === id,
+        ok: Boolean(result.probe.ok),
+        bps: Number(result.probe.bps) || 0,
+        ttfb: Number(result.probe.ttfb) || 0,
+        error: result.probe.ok ? '' : String(result.probe.error || '测速失败'),
+      }
+    }).sort((left, right) => (Number(right.ok) - Number(left.ok)) || (right.bps - left.bps) || (left.ttfb - right.ttfb))
+    const available = results.find(item => item.ok)
+    const auto = {
+      id: 'auto',
+      name: '自动（测速最快）',
+      selected: selected === 'auto',
+      ok: Boolean(available),
+      bps: available ? available.bps : 0,
+      ttfb: available ? available.ttfb : 0,
+      error: available ? '' : '暂无可用线路',
+    }
+    return setState({
+      mirrors: [auto, ...results],
+      mirrorTesting: false,
+      benchmark: results.map(item => ({ name: item.name, ok: item.ok, bps: item.bps, ttfb: item.ttfb, bytes: 0, error: item.error })),
+    })
+  } catch (error) {
+    if (!isCurrent(token)) return snapshot()
+    setState({ mirrorTesting: false, error: '测速失败：' + (error.message || error) })
+    throw error
+  } finally {
+    if (isCurrent(token)) {
+      running = false
+      endJob(token)
+    }
+  }
+}
+
+function selectMirror(id) {
+  const choice = mirrorChoices().find(item => item.id === id)
+  if (!choice) throw new Error('未知的加速线路')
+  db.setSetting('update.accelerator', id)
+  db.setSetting('update.fastSource', '')
+  const mirrors = mirrorChoices()
+  if (!state.asset || !state.asset.rawUrl) return setState({ mirrors })
+  const allSources = allGithubSources()
+  const sources = id === 'auto' ? allSources : allSources.filter(source => mirrorId(source.id) === id)
+  const candidates = buildCandidateList(state.asset.rawUrl, sources, true)
+  if (!candidates.length) throw new Error('当前网络模式下没有可用的 GitHub 线路')
+  const first = candidates[0]
+  return setState({
+    status: 'available',
+    source: id === 'auto' ? choice.name : first.name,
+    speed: 0,
+    benchmark: [],
+    error: '',
+    progress: 0,
+    asset: {
+      ...state.asset,
+      url: first.url,
+      sourceId: first.id,
+      sourceType: first.type,
+      candidates,
+    },
+    mirrors: mirrors.map(item => ({ ...item, selected: item.id === id })),
+  })
+}
+
 function backoffSetting(id) {
   try { return JSON.parse(db.getSetting('update.backoff.' + id) || '{}') } catch { return {} }
 }
@@ -439,7 +579,7 @@ async function check({ manual = false } = {}) {
   }
   const token = beginJob()
   running = true
-  setState({ status: 'checking', error: '', progress: 0, asset: null, speed: 0, benchmark: [] })
+  setState({ status: 'checking', error: '', progress: 0, asset: null, speed: 0, benchmark: [], mirrors: mirrorChoices(), mirrorTesting: false })
   const failures = []
   let upToDate = null
   let available = null
@@ -494,6 +634,7 @@ async function check({ manual = false } = {}) {
         error: '',
         asset: {
           url: available.url,
+          rawUrl,
           size: Number(available.asset.size),
           sha256: String(available.asset.sha256).toLowerCase(),
           format: available.format,
@@ -502,6 +643,8 @@ async function check({ manual = false } = {}) {
           sourceType: available.source.type,
           candidates: buildCandidateList(rawUrl, sources),
         },
+        mirrors: /^https:\/\/github\.com\//i.test(rawUrl) ? mirrorChoices() : [],
+        mirrorTesting: false,
       })
     }
     if (upToDate) {
@@ -515,10 +658,12 @@ async function check({ manual = false } = {}) {
         progress: 0,
         error: failures.join('\n'),
         asset: null,
+        mirrors: mirrorChoices(),
+        mirrorTesting: false,
       })
     }
     if (failures.length) throw new Error(failures.join('\n'))
-    return setState({ status: 'up-to-date', speed: 0, benchmark: [], checkedAt: new Date().toISOString(), progress: 0, asset: null })
+    return setState({ status: 'up-to-date', speed: 0, benchmark: [], checkedAt: new Date().toISOString(), progress: 0, asset: null, mirrors: mirrorChoices(), mirrorTesting: false })
   } catch (error) {
     if (!isCurrent(token)) return snapshot()
     setState({ status: 'error', speed: 0, benchmark: [], error: error.message || '检查更新失败', progress: 0 })
@@ -811,4 +956,4 @@ function removeSource(id) {
   return db.deleteSource(id)
 }
 
-module.exports = { init, snapshot, check, download, install, cancel, listSources, addSource, removeSource, hasSources }
+module.exports = { init, snapshot, check, download, install, cancel, benchmarkMirrors, selectMirror, listSources, addSource, removeSource, hasSources }

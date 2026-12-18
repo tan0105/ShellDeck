@@ -98,6 +98,8 @@ contextBridge.exposeInMainWorld('shellDeck', {
     download: () => invoke('updater:download'),
     install: () => invoke('updater:install'),
     cancel: () => invoke('updater:cancel'),
+    testMirrors: () => invoke('updater:testMirrors'),
+    selectMirror: id => invoke('updater:selectMirror', id),
     listSources: () => invoke('updater:listSources'),
     addSource: source => invoke('updater:addSource', source),
     removeSource: id => invoke('updater:removeSource', id),
